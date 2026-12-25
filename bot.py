@@ -406,6 +406,21 @@ def db_recent_users(limit: int = 10):
     ]
 
 
+def db_all_user_ids(exclude_id=None):
+    with DB_LOCK:
+        with sqlite3.connect(CACHE_DB_PATH) as conn:
+            if exclude_id is not None:
+                rows = conn.execute(
+                    "SELECT user_id FROM users WHERE user_id != ? ORDER BY last_seen DESC",
+                    (int(exclude_id),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT user_id FROM users ORDER BY last_seen DESC"
+                ).fetchall()
+    return [int(r[0]) for r in rows]
+
+
 def get_db_size_bytes() -> int:
     total = 0
     for suffix in ("", "-wal", "-shm", "-journal"):
@@ -2350,6 +2365,9 @@ def build_admin_panel():
         types.InlineKeyboardButton("Очистить кэш", callback_data="adm:clear_confirm"),
     )
     kb.add(
+        types.InlineKeyboardButton("Рассылка всем", callback_data="adm:broadcast"),
+    )
+    kb.add(
         types.InlineKeyboardButton("Обновить", callback_data="adm:home"),
         types.InlineKeyboardButton("Закрыть", callback_data="cancel"),
     )
@@ -2416,6 +2434,101 @@ def build_recent_users_view():
     return text, kb
 
 
+def prompt_broadcast_confirm(chat_id: int, from_chat_id=None, source_msg_id=None, text_body=None, reply_to_message_id=None):
+    recipients = db_all_user_ids(exclude_id=ADMIN_ID)
+    if not recipients:
+        bot.send_message(chat_id, "Нет пользователей для рассылки (кроме тебя).", reply_to_message_id=reply_to_message_id)
+        return
+    payload = {}
+    if text_body is not None:
+        payload["text"] = text_body
+    else:
+        payload["from_chat_id"] = from_chat_id
+        payload["message_id"] = source_msg_id
+    key = store_action(payload)
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("Отправить всем", callback_data=f"adm:bc_send:{key}"),
+        types.InlineKeyboardButton("Отмена", callback_data="cancel"),
+    )
+    preview = f"Отправить это сообщение всем пользователям ({len(recipients)} чел., кроме тебя)?"
+    if text_body is not None:
+        snippet = text_body if len(text_body) <= 500 else text_body[:500] + "…"
+        preview = f"{preview}\n\nТекст:\n{snippet}"
+    bot.send_message(chat_id, preview, reply_markup=kb, reply_to_message_id=reply_to_message_id)
+
+
+def _send_broadcast_item(target_id: int, payload: dict):
+    if "text" in payload:
+        bot.send_message(target_id, payload["text"])
+    else:
+        bot.copy_message(target_id, payload["from_chat_id"], payload["message_id"])
+
+
+def run_broadcast(admin_chat_id: int, status_msg_id: int, payload: dict):
+    recipients = db_all_user_ids(exclude_id=ADMIN_ID)
+    total = len(recipients)
+    if total == 0:
+        safe_edit_text(admin_chat_id, status_msg_id, "Нет пользователей для рассылки (кроме тебя).")
+        return
+
+    sent = 0
+    blocked = 0
+    failed = 0
+    last_update = time.time()
+
+    for idx, target_id in enumerate(recipients, start=1):
+        try:
+            _send_broadcast_item(target_id, payload)
+            sent += 1
+        except telebot.apihelper.ApiTelegramException as e:
+            if e.error_code == 429:
+                retry_after = 3
+                try:
+                    params = (e.result_json or {}).get("parameters") or {}
+                    retry_after = int(params.get("retry_after", 3))
+                except Exception:
+                    pass
+                time.sleep(max(1, min(retry_after, 60)))
+                try:
+                    _send_broadcast_item(target_id, payload)
+                    sent += 1
+                except Exception:
+                    failed += 1
+            elif e.error_code == 403:
+                blocked += 1
+            else:
+                desc = str(e).lower()
+                if "chat not found" in desc or "blocked" in desc or "deactivated" in desc:
+                    blocked += 1
+                else:
+                    failed += 1
+        except Exception:
+            failed += 1
+
+        now = time.time()
+        if idx < total and (now - last_update) >= PROGRESS_INTERVAL:
+            safe_edit_text(
+                admin_chat_id,
+                status_msg_id,
+                f"Рассылка: {idx}/{total}\nДоставлено: {sent} | Недоступны: {blocked} | Ошибки: {failed}",
+            )
+            last_update = now
+
+        time.sleep(0.05)
+
+    safe_edit_text(
+        admin_chat_id,
+        status_msg_id,
+        (
+            f"Рассылка завершена ({total} чел.).\n"
+            f"Доставлено: {sent}\n"
+            f"Заблокировали/недоступны: {blocked}\n"
+            f"Ошибки: {failed}"
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Telegram command & message handlers
 # ---------------------------------------------------------------------------
@@ -2461,6 +2574,33 @@ def cmd_admin(m):
         return
     text, kb = build_admin_panel()
     bot.reply_to(m, text, reply_markup=kb)
+
+
+@bot.message_handler(commands=["broadcast"])
+def cmd_broadcast(m):
+    uid = m.from_user.id if m.from_user else None
+    if not is_admin(uid):
+        if not is_group_chat(m.chat):
+            bot.reply_to(m, "Неизвестная команда. Напиши /help для списка возможностей.")
+        return
+    parts = (m.text or "").split(maxsplit=1)
+    if len(parts) > 1 and parts[1].strip():
+        prompt_broadcast_confirm(m.chat.id, text_body=parts[1].strip(), reply_to_message_id=m.message_id)
+        return
+    if m.reply_to_message:
+        prompt_broadcast_confirm(
+            m.chat.id,
+            from_chat_id=m.chat.id,
+            source_msg_id=m.reply_to_message.message_id,
+            reply_to_message_id=m.reply_to_message.message_id,
+        )
+        return
+    set_user_state(uid, {"type": "broadcast", "chat_id": m.chat.id})
+    bot.send_message(
+        m.chat.id,
+        "Отправь сообщение для рассылки всем пользователям (текст, фото, видео, голосовое и т.д.).\nДля отмены отправь /cancel",
+        reply_markup=types.ForceReply(selective=True),
+    )
 
 
 @bot.message_handler(commands=["audio"])
@@ -2611,6 +2751,30 @@ def on_admin_callback(c):
         bot.answer_callback_query(c.id, f"Удалено: {deleted}")
         text, kb = build_admin_panel()
         safe_edit_text(chat_id, msg_id, f"Кэш очищен (удалено {deleted}).\n\n{text}", reply_markup=kb)
+    elif data == "adm:broadcast":
+        bot.answer_callback_query(c.id)
+        set_user_state(uid, {"type": "broadcast", "chat_id": chat_id})
+        bot.send_message(
+            chat_id,
+            "Отправь сообщение для рассылки всем пользователям (текст, фото, видео, голосовое и т.д.).\nДля отмены отправь /cancel",
+            reply_markup=types.ForceReply(selective=True),
+        )
+    elif data.startswith("adm:bc_send:"):
+        key = data.split(":", 2)[2]
+        payload = get_action(key)
+        if not payload:
+            bot.answer_callback_query(c.id, "Запрос устарел, создай рассылку заново.")
+            safe_edit_text(chat_id, msg_id, "Запрос на рассылку устарел.")
+            return
+        with CACHE_LOCK:
+            ACTION_CACHE.pop(key, None)
+        bot.answer_callback_query(c.id, "Рассылка запущена")
+        safe_edit_text(chat_id, msg_id, "Рассылка запущена...")
+        threading.Thread(
+            target=run_broadcast,
+            args=(chat_id, msg_id, payload),
+            daemon=True,
+        ).start()
 
 
 @bot.callback_query_handler(
@@ -2922,6 +3086,23 @@ def strip_leading_bot_mention(text: str):
     return False, text
 
 
+@bot.message_handler(
+    func=lambda m: bool(m.from_user and is_admin(m.from_user.id)),
+    content_types=["photo", "video", "animation", "document", "audio", "voice", "video_note", "sticker"],
+)
+def on_admin_media(m):
+    uid = m.from_user.id if m.from_user else None
+    state = get_user_state(uid)
+    if state and state.get("chat_id") == m.chat.id and state.get("type") == "broadcast":
+        pop_user_state(uid)
+        prompt_broadcast_confirm(
+            m.chat.id,
+            from_chat_id=m.chat.id,
+            source_msg_id=m.message_id,
+            reply_to_message_id=m.message_id,
+        )
+
+
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def on_text(m):
     text = (m.text or "").strip()
@@ -2944,6 +3125,16 @@ def on_text(m):
                 note = parts[1].strip() if len(parts) > 1 else ""
                 db_whitelist_add(new_uid, note)
                 bot.reply_to(m, f"Пользователь {new_uid} добавлен в вайтлист." + (f" ({note})" if note else ""))
+                return
+
+            if state["type"] == "broadcast" and is_admin(uid):
+                pop_user_state(uid)
+                prompt_broadcast_confirm(
+                    m.chat.id,
+                    from_chat_id=m.chat.id,
+                    source_msg_id=m.message_id,
+                    reply_to_message_id=m.message_id,
+                )
                 return
 
             if state["type"] == "clip_range":
@@ -2978,6 +3169,7 @@ def on_text(m):
                 "/clip": cmd_clip,
                 "/stats": cmd_stats,
                 "/admin": cmd_admin,
+                "/broadcast": cmd_broadcast,
                 "/clearcache": cmd_clearcache,
                 "/cancel": cmd_cancel,
             }
@@ -3063,6 +3255,7 @@ BOT_COMMANDS = [
 
 ADMIN_COMMANDS = BOT_COMMANDS + [
     types.BotCommand("admin", "Админ-панель"),
+    types.BotCommand("broadcast", "Рассылка всем пользователям"),
     types.BotCommand("clearcache", "Очистить кэш"),
 ]
 
