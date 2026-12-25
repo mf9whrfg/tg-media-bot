@@ -1,0 +1,34 @@
+# AGENTS.md
+
+Правила и контекст репозитория `tg-media-bot` для AI-агентов.
+
+## Обзор проекта
+- Telegram-бот на Python (`pyTelegramBotAPI`, `yt-dlp`, `requests`, `ffmpeg`).
+- Основной файл: `bot.py`.
+- Целевое окружение: **Termux** на Android (`autodeploy.sh` каждые 30 секунд проверяет `origin/main`, делает `git reset --hard`, при изменении `requirements.txt` запускает `pip install`, и перезапускает tmux-сессию `bot`).
+- Зависимости: стараться не добавлять тяжёлые pip-пакеты (особенно с нативной сборкой), чтобы не ломать автодеплой в Termux. Для обработки обложек/медиа использовать `ffmpeg`.
+
+## Командное меню Telegram (обязательно)
+- При добавлении, переименовании или удалении **любой** команды бота (`/command`) обязательно обновляй:
+  1. `BOT_COMMANDS` в `bot.py` (регистрируется автоматически при старте через `register_bot_commands()` → `bot.set_my_commands(BOT_COMMANDS)`).
+  2. `HELP_TEXT` в `bot.py`.
+  3. Список возможностей в `README.md`, если изменение заметно пользователю.
+
+## Текущие команды
+- `/start` — Обновить меню и показать возможности
+- `/help` — Справка по боту
+- `/music` — Поиск музыки по названию
+- `/audio` — Скачать аудио по ссылке (MP3)
+
+## Архитектурные детали
+- Очередь загрузок: `DL_SEMAPHORE = threading.Semaphore(1)` (телефон/Termux не должен параллельно тянуть несколько видео).
+- Кэш `file_id`: SQLite-база `cache.db` (в `.gitignore`).
+- Inline-кнопки: короткие ключи в `ACTION_CACHE` через `secrets.token_hex(4)` с TTL 30 минут.
+- Прогресс-бар: `ProgressUpdater` с троттлингом `PROGRESS_INTERVAL = 2.5` сек, чтобы не ловить flood-лимиты Telegram.
+- Лимиты: `MAX_BYTES = 49 * 1024 * 1024` (ограничение Telegram Bot API — 50 МБ), `MAX_PLAYLIST_ITEMS = 50`.
+- Ошибки `bot.edit_message_text` с `"message is not modified"` безопасно игнорируются.
+
+## Проверка перед коммитом
+- Проверять синтаксис: `python3 -m py_compile bot.py`.
+- Не коммитить `.env`, `deploy.log`, `cache.db`, `cache.db-*`.
+- Делать коммиты напрямую в `main` (если пользователь не просил ветку/PR), т.к. `autodeploy.sh` следит за `origin/main`.

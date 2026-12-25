@@ -1210,7 +1210,23 @@ def on_text(m):
         ).start()
 
 
+BOT_COMMANDS = [
+    types.BotCommand("start", "Обновить меню и показать возможности"),
+    types.BotCommand("help", "Справка по боту"),
+    types.BotCommand("music", "Поиск музыки по названию"),
+    types.BotCommand("audio", "Скачать аудио по ссылке (MP3)"),
+]
+
+
+def register_bot_commands():
+    try:
+        bot.set_my_commands(BOT_COMMANDS)
+    except Exception as e:
+        print(f"failed to register bot commands: {e}", flush=True)
+
+
 if __name__ == "__main__":
     init_cache_db()
+    register_bot_commands()
     print("media bot started", flush=True)
     bot.infinity_polling(skip_pending=True)
