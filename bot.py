@@ -99,8 +99,7 @@ HELP_TEXT = (
     "Текст песни: кнопка «Текст песни» под отправленным треком\n"
     "Inline-режим: @имя_бота запрос (отправка треков/видео в любом чате)\n"
     "Группы: бот реагирует на ссылки и команды в групповых чатах\n"
-    "Статистика: /stats\n"
-    "Админ: /admin, /clearcache\n\n"
+    "Статистика: /stats\n\n"
     "Повторные запросы отправляются мгновенно из кэша.\n"
     "Ограничение Telegram: до 50 МБ на файл."
 )
@@ -2444,7 +2443,8 @@ def cmd_stats(m):
 def cmd_clearcache(m):
     uid = m.from_user.id if m.from_user else None
     if not is_admin(uid):
-        bot.reply_to(m, "Эта команда доступна только администратору.")
+        if not is_group_chat(m.chat):
+            bot.reply_to(m, "Неизвестная команда. Напиши /help для списка возможностей.")
         return
     deleted = db_clear_cache()
     bot.reply_to(m, f"Кэш очищен. Удалено записей: {deleted}.\nТекущий размер cache.db: {format_bytes(get_db_size_bytes())}")
@@ -2454,7 +2454,8 @@ def cmd_clearcache(m):
 def cmd_admin(m):
     uid = m.from_user.id if m.from_user else None
     if not is_admin(uid):
-        bot.reply_to(m, "Эта команда доступна только администратору.")
+        if not is_group_chat(m.chat):
+            bot.reply_to(m, "Неизвестная команда. Напиши /help для списка возможностей.")
         return
     text, kb = build_admin_panel()
     bot.reply_to(m, text, reply_markup=kb)
@@ -2543,7 +2544,7 @@ def on_cancel(c):
 def on_admin_callback(c):
     uid = c.from_user.id if c.from_user else None
     if not is_admin(uid):
-        bot.answer_callback_query(c.id, "Только для администратора.", show_alert=True)
+        bot.answer_callback_query(c.id)
         return
     data = c.data
     chat_id = c.message.chat.id
@@ -2983,8 +2984,11 @@ BOT_COMMANDS = [
     types.BotCommand("audio", "Скачать аудио по ссылке (MP3)"),
     types.BotCommand("clip", "Обрезать по таймкоду (0:30-1:00)"),
     types.BotCommand("stats", "Статистика и размер кэша"),
+]
+
+ADMIN_COMMANDS = BOT_COMMANDS + [
     types.BotCommand("admin", "Админ-панель"),
-    types.BotCommand("clearcache", "Очистить кэш (админ)"),
+    types.BotCommand("clearcache", "Очистить кэш"),
 ]
 
 
@@ -2993,11 +2997,15 @@ def register_bot_commands():
         bot.set_my_commands(BOT_COMMANDS)
     except Exception as e:
         print(f"failed to register bot commands: {e}", flush=True)
+    try:
+        bot.set_my_commands(ADMIN_COMMANDS, scope=types.BotCommandScopeChat(chat_id=ADMIN_ID))
+    except Exception as e:
+        print(f"failed to register admin commands: {e}", flush=True)
 
 
 if __name__ == "__main__":
     cleanup_stale_tempdirs()
     init_cache_db()
     register_bot_commands()
-    print(f"media bot started (admin={ADMIN_ID})", flush=True)
+    print("media bot started", flush=True)
     bot.infinity_polling(skip_pending=True)
