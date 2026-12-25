@@ -214,8 +214,10 @@ def db_delete_file(cache_key: str):
             conn.commit()
 
 
-def db_search_cache(query: str, limit: int = 20):
+def db_search_cache(query: str, limit: int = 25, offset: int = 0):
     q = (query or "").strip()
+    lim = max(1, int(limit))
+    off = max(0, int(offset))
     with DB_LOCK:
         with sqlite3.connect(CACHE_DB_PATH) as conn:
             if q:
@@ -231,9 +233,9 @@ def db_search_cache(query: str, limit: int = 20):
                           OR cache_key LIKE ?
                       )
                     ORDER BY created_at DESC
-                    LIMIT ?
+                    LIMIT ? OFFSET ?
                     """,
-                    (like, like, like, int(limit)),
+                    (like, like, like, lim, off),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -242,9 +244,9 @@ def db_search_cache(query: str, limit: int = 20):
                     FROM file_cache
                     WHERE kind IN ('audio', 'video', 'voice')
                     ORDER BY created_at DESC
-                    LIMIT ?
+                    LIMIT ? OFFSET ?
                     """,
-                    (int(limit),),
+                    (lim, off),
                 ).fetchall()
     return [
         {
@@ -2803,13 +2805,23 @@ def on_inline_query(q):
         db_touch_user(q.from_user)
 
     query = (q.query or "").strip()
-    results = []
-    cached_items = db_search_cache(query, limit=15)
+    try:
+        offset = max(0, int(q.offset)) if q.offset else 0
+    except ValueError:
+        offset = 0
 
+    page_size = 25
+    cached_items = db_search_cache(query, limit=page_size + 1, offset=offset)
+    has_more = len(cached_items) > page_size
+    cached_items = cached_items[:page_size]
+    next_offset = str(offset + page_size) if has_more else ""
+
+    results = []
     for item in cached_items:
         rid = hashlib.md5(f"{item['cache_key']}:{item['file_id']}".encode("utf-8")).hexdigest()[:32]
         kind = item["kind"]
         title = item["title"]
+        dur = format_duration(item.get("duration"))
         try:
             if kind == "audio":
                 results.append(
@@ -2819,12 +2831,13 @@ def on_inline_query(q):
                     )
                 )
             elif kind == "video":
+                desc = f"{dur} • Видео" if dur else "Видео из кэша"
                 results.append(
                     types.InlineQueryResultCachedVideo(
                         id=rid,
                         video_file_id=item["file_id"],
                         title=title[:64] or "Видео",
-                        description="Из кэша",
+                        description=desc,
                     )
                 )
             elif kind == "voice":
@@ -2838,10 +2851,10 @@ def on_inline_query(q):
         except Exception:
             continue
 
-    # If cache has few matches and user typed a search query, search YouTube quickly
-    if len(results) < 5 and len(query) >= 2:
+    # If cache has no matches on first page and user typed a search query, search YouTube
+    if not results and offset == 0 and len(query) >= 2:
         try:
-            found = search_music(query, limit=5)
+            found = search_music(query, limit=10)
             for idx, item in enumerate(found):
                 dur = format_duration(item["duration"])
                 desc = f"{item['channel']} • {dur}".strip(" •") if item["channel"] or dur else "YouTube"
@@ -2860,7 +2873,13 @@ def on_inline_query(q):
             pass
 
     try:
-        bot.answer_inline_query(q.id, results[:25], cache_time=10, is_personal=is_whitelist_enabled())
+        bot.answer_inline_query(
+            q.id,
+            results[:50],
+            cache_time=10,
+            is_personal=is_whitelist_enabled(),
+            next_offset=next_offset,
+        )
     except Exception as e:
         print(f"inline query error: {e}", flush=True)
 
