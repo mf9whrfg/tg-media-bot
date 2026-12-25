@@ -2877,6 +2877,32 @@ def cmd_cancel(m):
         bot.reply_to(m, "Нет активного действия для отмены.")
 
 
+BOT_USERNAME = ""
+
+
+def get_bot_username() -> str:
+    global BOT_USERNAME
+    if not BOT_USERNAME:
+        try:
+            me = bot.get_me()
+            if me and getattr(me, "username", None):
+                BOT_USERNAME = me.username.strip()
+        except Exception as e:
+            print(f"failed to fetch bot username: {e}", flush=True)
+    return BOT_USERNAME
+
+
+def strip_leading_bot_mention(text: str):
+    """If text starts with @<bot_username>, strip it and return (True, rest)."""
+    uname = get_bot_username()
+    if not uname:
+        return False, text
+    m = re.match(rf"^@{re.escape(uname)}(?:\s+(.*)|$)", text, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        return True, (m.group(1) or "").strip()
+    return False, text
+
+
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def on_text(m):
     text = (m.text or "").strip()
@@ -2914,12 +2940,42 @@ def on_text(m):
                 send_clip_options(m.chat.id, state["url"], state["platform"], start, end, reply_to_message_id=m.message_id)
                 return
 
+    # Support explicit @bot_username prefix (e.g. "@T00LYbot /music" or "@T00LYbot query")
+    mentioned, rest = strip_leading_bot_mention(text)
+    if mentioned:
+        text = rest
+        if not text:
+            if check_message_access(m, notify_in_group=True):
+                bot.reply_to(m, HELP_TEXT)
+            return
+        if text.startswith("/"):
+            cmd_token = text.split(maxsplit=1)[0].split("@", 1)[0].lower()
+            m.text = text
+            cmd_map = {
+                "/start": cmd_start,
+                "/help": cmd_start,
+                "/music": cmd_music,
+                "/audio": cmd_audio,
+                "/clip": cmd_clip,
+                "/stats": cmd_stats,
+                "/admin": cmd_admin,
+                "/clearcache": cmd_clearcache,
+                "/cancel": cmd_cancel,
+            }
+            handler = cmd_map.get(cmd_token)
+            if handler:
+                handler(m)
+                return
+            if check_message_access(m, notify_in_group=True):
+                bot.reply_to(m, "Неизвестная команда. Напиши /help для списка возможностей.")
+            return
+
     match = URL_RE.search(text)
     if not match:
-        # In groups, ignore regular chat messages and unknown commands
-        if in_group:
+        # In groups, ignore regular chat messages unless the bot was explicitly mentioned
+        if in_group and not mentioned:
             return
-        if not check_message_access(m):
+        if not check_message_access(m, notify_in_group=mentioned):
             return
         if text.startswith("/"):
             bot.reply_to(m, "Неизвестная команда. Напиши /help для списка возможностей.")
@@ -2939,7 +2995,7 @@ def on_text(m):
     url = clean_url(match.group(0))
     platform = detect_platform(url)
     if not platform:
-        if not in_group and check_message_access(m):
+        if (not in_group or mentioned) and check_message_access(m, notify_in_group=mentioned):
             bot.reply_to(
                 m,
                 "Поддерживаются TikTok, Instagram, YouTube (вкл. Shorts), SoundCloud и Spotify.",
@@ -3006,6 +3062,7 @@ def register_bot_commands():
 if __name__ == "__main__":
     cleanup_stale_tempdirs()
     init_cache_db()
+    get_bot_username()
     register_bot_commands()
     print("media bot started", flush=True)
     bot.infinity_polling(skip_pending=True)
