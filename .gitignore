@@ -3,3 +3,4 @@ __pycache__/
 deploy.log
 cache.db
 cache.db-*
+.running_commit

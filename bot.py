@@ -30,6 +30,25 @@ THUMB_PARAM = "thumbnail" if "thumbnail" in _SEND_AUDIO_PARAMS else "thumb"
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "7877332060"))
 BOT_START_TIME = time.time()
 
+
+def _get_bot_version() -> str:
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+BOT_VERSION = _get_bot_version()
+
 MAX_BYTES = 49 * 1024 * 1024
 MAX_GET_FILE_BYTES = 19 * 1024 * 1024
 MAX_THUMB_BYTES = 200 * 1024
@@ -2346,7 +2365,8 @@ def build_admin_panel():
         f"Кэш: {st['total_cached']} ({format_bytes(st['db_size'])})\n"
         f"Очередь: {q_len}" + (" (активна)" if active else "") + "\n"
         f"Пользователей: {st['total_users']}\n"
-        f"Аптайм: {format_uptime(time.time() - BOT_START_TIME)}"
+        f"Аптайм: {format_uptime(time.time() - BOT_START_TIME)}\n"
+        f"Версия: {BOT_VERSION}"
     )
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.add(
