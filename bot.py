@@ -1,3 +1,4 @@
+import hashlib
 import html
 import inspect
 import json
@@ -10,8 +11,9 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
 import requests
 import telebot
@@ -25,23 +27,36 @@ bot = telebot.TeleBot(TOKEN, parse_mode=None)
 _SEND_AUDIO_PARAMS = inspect.signature(bot.send_audio).parameters
 THUMB_PARAM = "thumbnail" if "thumbnail" in _SEND_AUDIO_PARAMS else "thumb"
 
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "7877332060"))
+BOT_START_TIME = time.time()
+
 MAX_BYTES = 49 * 1024 * 1024
+MAX_GET_FILE_BYTES = 19 * 1024 * 1024
 MAX_THUMB_BYTES = 200 * 1024
 MAX_PLAYLIST_ITEMS = 50
+MAX_VIDEO_NOTE_SEC = 60
+VIDEO_NOTE_SIZE = 480
+MAX_CLIP_SEC = 600
 PROGRESS_INTERVAL = 2.5
-
-DL_SEMAPHORE = threading.Semaphore(1)
 
 # In-memory cache for inline button callbacks
 ACTION_CACHE = {}
 CACHE_LOCK = threading.Lock()
 CACHE_TTL = 1800
 
-# Persistent SQLite cache for Telegram file_id
+# In-memory state for multi-step prompts (e.g. timecode input, whitelist add)
+USER_STATES = {}
+STATE_LOCK = threading.Lock()
+STATE_TTL = 300
+
+# Persistent SQLite cache for Telegram file_id, whitelist, settings, users
 CACHE_DB_PATH = Path(__file__).with_name("cache.db")
 DB_LOCK = threading.Lock()
 
 URL_RE = re.compile(r"https?://[^\s]+", re.IGNORECASE)
+TIMECODE_RANGE_RE = re.compile(
+    r"(\d+(?::\d{1,2}){0,2})\s*[-–—]\s*(\d+(?::\d{1,2}){0,2})"
+)
 
 TRACKING_PARAMS = {
     "si",
@@ -75,10 +90,17 @@ TRACKING_PARAMS = {
 
 HELP_TEXT = (
     "Отправь ссылку или название трека:\n\n"
-    "Видео: TikTok (видео/аудио), YouTube (360p / 720p / 1080p / аудио)\n"
+    "Видео: TikTok, Instagram (Reels/Stories/посты), YouTube, YouTube Shorts\n"
     "Музыка: YouTube, YouTube Music, SoundCloud, Spotify\n"
+    "Форматы: видео (360p/720p/1080p), аудио (MP3), кружочек (1:1 до 60с), голосовое (ogg/opus)\n"
     "Плейлисты: YouTube и Spotify (до 50 треков)\n"
-    "Поиск музыки: просто напиши название трека или /music <запрос>\n\n"
+    "Поиск музыки: напиши название трека (в ЛС) или /music <запрос>\n"
+    "Обрезка: /clip <ссылка> 0:30-1:00 или кнопка «Обрезать» под ссылкой\n"
+    "Текст песни: кнопка «Текст песни» под отправленным треком\n"
+    "Inline-режим: @имя_бота запрос (отправка треков/видео в любом чате)\n"
+    "Группы: бот реагирует на ссылки и команды в групповых чатах\n"
+    "Статистика: /stats\n"
+    "Админ: /admin, /clearcache\n\n"
     "Повторные запросы отправляются мгновенно из кэша.\n"
     "Ограничение Telegram: до 50 МБ на файл."
 )
@@ -90,7 +112,7 @@ USER_AGENT = (
 
 
 # ---------------------------------------------------------------------------
-# Cache helpers (in-memory callback cache + SQLite Telegram file_id cache)
+# Cache & SQLite helpers (file_id cache, settings, whitelist, users)
 # ---------------------------------------------------------------------------
 
 def init_cache_db():
@@ -106,6 +128,34 @@ def init_cache_db():
                     performer TEXT,
                     duration INTEGER,
                     created_at INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS whitelist (
+                    user_id INTEGER PRIMARY KEY,
+                    note TEXT,
+                    added_at INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY,
+                    username TEXT,
+                    first_name TEXT,
+                    last_seen INTEGER NOT NULL,
+                    requests_count INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -165,6 +215,243 @@ def db_delete_file(cache_key: str):
             conn.commit()
 
 
+def db_search_cache(query: str, limit: int = 20):
+    q = (query or "").strip()
+    with DB_LOCK:
+        with sqlite3.connect(CACHE_DB_PATH) as conn:
+            if q:
+                like = f"%{q}%"
+                rows = conn.execute(
+                    """
+                    SELECT cache_key, kind, file_id, title, performer, duration
+                    FROM file_cache
+                    WHERE kind IN ('audio', 'video', 'voice')
+                      AND (
+                          COALESCE(title, '') LIKE ?
+                          OR COALESCE(performer, '') LIKE ?
+                          OR cache_key LIKE ?
+                      )
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (like, like, like, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT cache_key, kind, file_id, title, performer, duration
+                    FROM file_cache
+                    WHERE kind IN ('audio', 'video', 'voice')
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (int(limit),),
+                ).fetchall()
+    return [
+        {
+            "cache_key": r[0],
+            "kind": r[1],
+            "file_id": r[2],
+            "title": r[3] or "Без названия",
+            "performer": r[4] or "",
+            "duration": r[5],
+        }
+        for r in rows
+    ]
+
+
+def db_get_setting(key: str, default: str = "") -> str:
+    with DB_LOCK:
+        with sqlite3.connect(CACHE_DB_PATH) as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def db_set_setting(key: str, value: str):
+    with DB_LOCK:
+        with sqlite3.connect(CACHE_DB_PATH) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                (key, str(value)),
+            )
+            conn.commit()
+
+
+def db_inc_counter(key: str, delta: int = 1):
+    with DB_LOCK:
+        with sqlite3.connect(CACHE_DB_PATH) as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            cur = 0
+            if row:
+                try:
+                    cur = int(row[0])
+                except ValueError:
+                    cur = 0
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                (key, str(cur + delta)),
+            )
+            conn.commit()
+
+
+def db_get_counter(key: str) -> int:
+    try:
+        return int(db_get_setting(key, "0"))
+    except ValueError:
+        return 0
+
+
+def is_whitelist_enabled() -> bool:
+    return db_get_setting("whitelist_enabled", "0") == "1"
+
+
+def set_whitelist_enabled(enabled: bool):
+    db_set_setting("whitelist_enabled", "1" if enabled else "0")
+
+
+def db_whitelist_add(user_id: int, note: str = ""):
+    with DB_LOCK:
+        with sqlite3.connect(CACHE_DB_PATH) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO whitelist (user_id, note, added_at) VALUES (?, ?, ?)",
+                (int(user_id), (note or "").strip()[:64], int(time.time())),
+            )
+            conn.commit()
+
+
+def db_whitelist_remove(user_id: int) -> bool:
+    with DB_LOCK:
+        with sqlite3.connect(CACHE_DB_PATH) as conn:
+            cur = conn.execute("DELETE FROM whitelist WHERE user_id = ?", (int(user_id),))
+            conn.commit()
+            return cur.rowcount > 0
+
+
+def db_whitelist_contains(user_id: int) -> bool:
+    with DB_LOCK:
+        with sqlite3.connect(CACHE_DB_PATH) as conn:
+            row = conn.execute("SELECT 1 FROM whitelist WHERE user_id = ?", (int(user_id),)).fetchone()
+    return row is not None
+
+
+def db_whitelist_list():
+    with DB_LOCK:
+        with sqlite3.connect(CACHE_DB_PATH) as conn:
+            rows = conn.execute(
+                """
+                SELECT w.user_id, w.note, w.added_at, u.username, u.first_name
+                FROM whitelist w
+                LEFT JOIN users u ON u.user_id = w.user_id
+                ORDER BY w.added_at DESC
+                """
+            ).fetchall()
+    return [
+        {
+            "user_id": r[0],
+            "note": r[1] or "",
+            "added_at": r[2],
+            "username": r[3] or "",
+            "first_name": r[4] or "",
+        }
+        for r in rows
+    ]
+
+
+def db_touch_user(user):
+    if not user or not getattr(user, "id", None):
+        return
+    uid = int(user.id)
+    username = (getattr(user, "username", None) or "")[:64]
+    first_name = (getattr(user, "first_name", None) or "")[:64]
+    now = int(time.time())
+    with DB_LOCK:
+        with sqlite3.connect(CACHE_DB_PATH) as conn:
+            conn.execute(
+                """
+                INSERT INTO users (user_id, username, first_name, last_seen, requests_count)
+                VALUES (?, ?, ?, ?, 1)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username = excluded.username,
+                    first_name = excluded.first_name,
+                    last_seen = excluded.last_seen,
+                    requests_count = users.requests_count + 1
+                """,
+                (uid, username, first_name, now),
+            )
+            conn.commit()
+
+
+def db_recent_users(limit: int = 10):
+    with DB_LOCK:
+        with sqlite3.connect(CACHE_DB_PATH) as conn:
+            rows = conn.execute(
+                """
+                SELECT user_id, username, first_name, last_seen, requests_count
+                FROM users
+                ORDER BY last_seen DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+    return [
+        {
+            "user_id": r[0],
+            "username": r[1] or "",
+            "first_name": r[2] or "",
+            "last_seen": r[3],
+            "requests_count": r[4],
+        }
+        for r in rows
+    ]
+
+
+def get_db_size_bytes() -> int:
+    total = 0
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        p = Path(f"{CACHE_DB_PATH}{suffix}")
+        if p.exists():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def db_stats() -> dict:
+    with DB_LOCK:
+        with sqlite3.connect(CACHE_DB_PATH) as conn:
+            kind_rows = conn.execute(
+                "SELECT kind, COUNT(*) FROM file_cache GROUP BY kind"
+            ).fetchall()
+            total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            whitelist_count = conn.execute("SELECT COUNT(*) FROM whitelist").fetchone()[0]
+    counts = {k: v for k, v in kind_rows}
+    total_cached = sum(counts.values())
+    return {
+        "counts": counts,
+        "total_cached": total_cached,
+        "db_size": get_db_size_bytes(),
+        "total_users": total_users,
+        "whitelist_count": whitelist_count,
+        "whitelist_enabled": is_whitelist_enabled(),
+        "cache_hits": db_get_counter("cache_hits"),
+        "downloads_ok": db_get_counter("downloads_ok"),
+        "downloads_err": db_get_counter("downloads_err"),
+        "clips_ok": db_get_counter("clips_ok"),
+        "lyrics_requests": db_get_counter("lyrics_requests"),
+    }
+
+
+def db_clear_cache() -> int:
+    with DB_LOCK:
+        with sqlite3.connect(CACHE_DB_PATH) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM file_cache").fetchone()[0]
+            conn.execute("DELETE FROM file_cache")
+            conn.commit()
+            conn.execute("VACUUM")
+    return count
+
+
 def cleanup_cache():
     now = time.time()
     with CACHE_LOCK:
@@ -187,8 +474,110 @@ def get_action(key: str):
         return item[0] if item else None
 
 
+def set_user_state(user_id: int, state: dict):
+    now = time.time()
+    with STATE_LOCK:
+        expired = [k for k, v in USER_STATES.items() if now - v[1] > STATE_TTL]
+        for k in expired:
+            USER_STATES.pop(k, None)
+        USER_STATES[int(user_id)] = (state, now)
+
+
+def get_user_state(user_id: int):
+    now = time.time()
+    with STATE_LOCK:
+        item = USER_STATES.get(int(user_id))
+        if not item:
+            return None
+        if now - item[1] > STATE_TTL:
+            USER_STATES.pop(int(user_id), None)
+            return None
+        return item[0]
+
+
+def pop_user_state(user_id: int):
+    with STATE_LOCK:
+        item = USER_STATES.pop(int(user_id), None)
+        if not item:
+            return None
+        if time.time() - item[1] > STATE_TTL:
+            return None
+        return item[0]
+
+
+def cleanup_stale_tempdirs():
+    tmp_root = Path(tempfile.gettempdir())
+    now = time.time()
+    for p in tmp_root.glob("tgdl_*"):
+        if p.is_dir():
+            try:
+                if now - p.stat().st_mtime > 300:
+                    shutil.rmtree(p, ignore_errors=True)
+            except OSError:
+                pass
+
+
 # ---------------------------------------------------------------------------
-# URL cleaning & platform detection
+# Access control helpers
+# ---------------------------------------------------------------------------
+
+def is_admin(user_id) -> bool:
+    try:
+        return user_id is not None and int(user_id) == ADMIN_ID
+    except (ValueError, TypeError):
+        return False
+
+
+def is_allowed(user_id) -> bool:
+    if is_admin(user_id):
+        return True
+    if not is_whitelist_enabled():
+        return True
+    try:
+        return db_whitelist_contains(int(user_id))
+    except (ValueError, TypeError):
+        return False
+
+
+def is_group_chat(chat) -> bool:
+    return getattr(chat, "type", "") in ("group", "supergroup")
+
+
+def check_message_access(m, notify_in_group: bool = False) -> bool:
+    user = getattr(m, "from_user", None)
+    if user:
+        db_touch_user(user)
+    uid = user.id if user else None
+    if is_allowed(uid):
+        return True
+    if not is_group_chat(m.chat) or notify_in_group:
+        bot.reply_to(
+            m,
+            f"Доступ к боту ограничен (включён вайтлист).\nВаш ID: {uid}",
+        )
+    return False
+
+
+def check_callback_access(c) -> bool:
+    user = getattr(c, "from_user", None)
+    if user:
+        db_touch_user(user)
+    uid = user.id if user else None
+    if is_allowed(uid):
+        return True
+    try:
+        bot.answer_callback_query(
+            c.id,
+            f"Доступ ограничен (вайтлист). Ваш ID: {uid}",
+            show_alert=True,
+        )
+    except Exception:
+        pass
+    return False
+
+
+# ---------------------------------------------------------------------------
+# URL cleaning, platform detection & timecode parsing
 # ---------------------------------------------------------------------------
 
 def clean_url(url: str) -> str:
@@ -214,7 +603,6 @@ def normalize_cache_url(url: str) -> str:
         host = host[4:]
     if host.startswith("m."):
         host = host[2:]
-    # Canonicalize YouTube watch / shorts / youtu.be video links
     if host == "youtu.be":
         vid = parsed.path.strip("/").split("/")[0]
         if vid:
@@ -227,6 +615,8 @@ def normalize_cache_url(url: str) -> str:
             parts = parsed.path.split("/")
             if len(parts) >= 3 and parts[2]:
                 return f"https://youtube.com/watch?v={parts[2]}"
+    if host in ("instagram.com", "instagr.am") or host.endswith(".instagram.com"):
+        return urlunparse((parsed.scheme.lower(), "instagram.com", parsed.path.rstrip("/"), "", "", ""))
     return urlunparse((parsed.scheme.lower(), host, parsed.path.rstrip("/"), "", parsed.query, ""))
 
 
@@ -239,9 +629,13 @@ def detect_platform(url: str):
         host = host[2:]
     if host in ("tiktok.com", "vm.tiktok.com", "vt.tiktok.com") or host.endswith(".tiktok.com"):
         return "tiktok"
+    if host in ("instagram.com", "instagr.am") or host.endswith(".instagram.com"):
+        return "instagram"
     if host in ("youtube.com", "youtu.be", "music.youtube.com") or host.endswith(".youtube.com"):
         if "music.youtube.com" in host:
             return "ytmusic"
+        if parsed.path.startswith("/shorts/"):
+            return "ytshorts"
         return "youtube"
     if host in ("soundcloud.com", "on.soundcloud.com") or host.endswith(".soundcloud.com"):
         return "soundcloud"
@@ -261,12 +655,49 @@ def is_youtube_playlist_url(url: str) -> bool:
     return parsed.path.rstrip("/") == "/playlist" and bool(get_youtube_list_id(url))
 
 
+def parse_timecode(s: str):
+    s = (s or "").strip()
+    if not s:
+        return None
+    parts = s.split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return None
+    if len(nums) == 1:
+        return float(nums[0])
+    if len(nums) == 2:
+        if nums[1] >= 60:
+            return None
+        return float(nums[0] * 60 + nums[1])
+    if len(nums) == 3:
+        if nums[1] >= 60 or nums[2] >= 60:
+            return None
+        return float(nums[0] * 3600 + nums[1] * 60 + nums[2])
+    return None
+
+
+def parse_time_range(text: str):
+    m = TIMECODE_RANGE_RE.search(text or "")
+    if not m:
+        return None
+    start = parse_timecode(m.group(1))
+    end = parse_timecode(m.group(2))
+    if start is None or end is None:
+        return None
+    if start < 0 or end <= start:
+        return None
+    return (start, end)
+
+
 def format_duration(seconds) -> str:
-    if not seconds:
+    if seconds is None:
         return ""
     try:
         total = int(seconds)
     except Exception:
+        return ""
+    if total < 0:
         return ""
     h, rem = divmod(total, 3600)
     m, s = divmod(rem, 60)
@@ -284,8 +715,24 @@ def format_bytes(num) -> str:
     return f"{mb:.2f} МБ"
 
 
+def format_uptime(seconds: float) -> str:
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}д")
+    if hours or parts:
+        parts.append(f"{hours}ч")
+    if mins or parts:
+        parts.append(f"{mins}м")
+    parts.append(f"{secs}с")
+    return " ".join(parts)
+
+
 # ---------------------------------------------------------------------------
-# Telegram progress bar updater (throttled to avoid flood limits)
+# Telegram UI helpers & progress bar updater
 # ---------------------------------------------------------------------------
 
 def safe_edit_text(chat_id: int, message_id: int, text: str, reply_markup=None):
@@ -295,7 +742,6 @@ def safe_edit_text(chat_id: int, message_id: int, text: str, reply_markup=None):
         msg = str(e).lower()
         if "message is not modified" in msg:
             return
-        # Ignore transient Telegram API errors during progress updates
 
 
 def safe_delete_message(chat_id: int, message_id: int):
@@ -303,6 +749,47 @@ def safe_delete_message(chat_id: int, message_id: int):
         bot.delete_message(chat_id, message_id)
     except Exception:
         pass
+
+
+def build_video_actions_markup(url: str = None, platform: str = None, file_id: str = None, cache_key: str = None):
+    key = store_action(
+        {
+            "url": url,
+            "platform": platform or "video",
+            "file_id": file_id,
+            "cache_key": cache_key,
+        }
+    )
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("Как кружочек", callback_data=f"vc:{key}"),
+        types.InlineKeyboardButton("Как голосовое", callback_data=f"vv:{key}"),
+    )
+    return kb
+
+
+def build_audio_actions_markup(
+    title: str = None,
+    performer: str = None,
+    url: str = None,
+    file_id: str = None,
+    cache_key: str = None,
+):
+    key = store_action(
+        {
+            "title": title or "",
+            "performer": performer or "",
+            "url": url,
+            "file_id": file_id,
+            "cache_key": cache_key,
+        }
+    )
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    buttons = [types.InlineKeyboardButton("Текст песни", callback_data=f"ly:{key}")]
+    if file_id or url:
+        buttons.append(types.InlineKeyboardButton("Как голосовое", callback_data=f"av:{key}"))
+    kb.add(*buttons)
+    return kb
 
 
 class ProgressUpdater:
@@ -409,7 +896,6 @@ def _parse_spotify_collection_embed(kind: str, item_id: str):
         if not t_name:
             continue
         subtitle = (item.get("subtitle") or "").replace("\xa0", " ").strip()
-        # Multiple artists are separated by comma or bullet
         artist = subtitle.split(",")[0].strip() if subtitle else ""
         query = f"{artist} - {t_name}" if artist and artist.lower() not in t_name.lower() else t_name
         tracks.append(query)
@@ -422,10 +908,6 @@ def _parse_spotify_collection_embed(kind: str, item_id: str):
 
 
 def resolve_spotify_url(url: str) -> dict:
-    """Returns dict:
-    - {"type": "track", "query": str, "canonical_url": str}
-    - {"type": "playlist", "title": str, "tracks": [str, ...], "truncated": bool, "canonical_url": str}
-    """
     resp = requests.get(
         url,
         timeout=15,
@@ -446,7 +928,6 @@ def resolve_spotify_url(url: str) -> dict:
     if "/artist/" in parsed.path:
         raise ValueError("Ссылки на артистов не поддерживаются. Пришли трек, альбом или плейлист.")
 
-    # Single track
     title = ""
     try:
         oe = requests.get(
@@ -474,6 +955,122 @@ def resolve_spotify_url(url: str) -> dict:
         query = title
 
     return {"type": "track", "query": query, "canonical_url": final_url}
+
+
+# ---------------------------------------------------------------------------
+# Lyrics lookup (lrclib.net + lyrics.ovh fallback, zero extra deps)
+# ---------------------------------------------------------------------------
+
+def clean_track_title(title: str) -> str:
+    t = (title or "").strip()
+    t = re.sub(
+        r"\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|mv|lyric\s*video)?|lyrics?|audio|video|hd|4k|hq|mv|live|prod\.?[^\)\]]*|feat\.?[^\)\]]*|ft\.?[^\)\]]*)[\)\]]",
+        "",
+        t,
+        flags=re.IGNORECASE,
+    )
+    t = re.sub(r"\s+", " ", t).strip(" -–—")
+    return t or (title or "").strip()
+
+
+def split_artist_title(title: str, performer: str = ""):
+    cleaned = clean_track_title(title)
+    perf = (performer or "").strip()
+    if " - " in cleaned:
+        left, right = cleaned.split(" - ", 1)
+        if left.strip() and right.strip():
+            return left.strip(), right.strip()
+    # Ignore generic YouTube channel suffixes when searching lyrics
+    perf = re.sub(r"\s*-\s*Topic$", "", perf, flags=re.IGNORECASE).strip()
+    perf = re.sub(r"VEVO$", "", perf, flags=re.IGNORECASE).strip()
+    return perf, cleaned
+
+
+def fetch_lyrics(title: str, performer: str = ""):
+    artist, track = split_artist_title(title, performer)
+    headers = {"User-Agent": "tg-media-bot/1.0"}
+
+    # 1. Exact lookup on lrclib.net
+    if artist and track:
+        try:
+            r = requests.get(
+                "https://lrclib.net/api/get",
+                params={"artist_name": artist, "track_name": track},
+                timeout=10,
+                headers=headers,
+            )
+            if r.ok:
+                data = r.json()
+                lyrics = (data.get("plainLyrics") or "").strip()
+                if lyrics:
+                    label = f"{data.get('artistName') or artist} — {data.get('trackName') or track}"
+                    return lyrics, label
+        except Exception:
+            pass
+
+    # 2. Search on lrclib.net
+    queries = []
+    if artist and track:
+        queries.append(f"{artist} {track}")
+    if track:
+        queries.append(track)
+    for q in queries:
+        try:
+            r = requests.get(
+                "https://lrclib.net/api/search",
+                params={"q": q},
+                timeout=10,
+                headers=headers,
+            )
+            if r.ok:
+                items = r.json()
+                if isinstance(items, list):
+                    for item in items:
+                        lyrics = (item.get("plainLyrics") or "").strip()
+                        if lyrics:
+                            a = (item.get("artistName") or artist or "").strip()
+                            t = (item.get("trackName") or track or "").strip()
+                            label = f"{a} — {t}" if a else t
+                            return lyrics, label
+        except Exception:
+            pass
+
+    # 3. Fallback: lyrics.ovh
+    if artist and track:
+        try:
+            url = f"https://api.lyrics.ovh/v1/{quote(artist)}/{quote(track)}"
+            r = requests.get(url, timeout=10, headers=headers)
+            if r.ok:
+                lyrics = (r.json().get("lyrics") or "").strip()
+                if lyrics:
+                    return lyrics, f"{artist} — {track}"
+        except Exception:
+            pass
+
+    return None, None
+
+
+def send_long_text(chat_id: int, text: str, reply_to_message_id: int = None):
+    chunk_size = 3900
+    parts = []
+    cur = text
+    while len(cur) > chunk_size:
+        split_at = cur.rfind("\n", 0, chunk_size)
+        if split_at <= 0:
+            split_at = chunk_size
+        parts.append(cur[:split_at].strip())
+        cur = cur[split_at:].strip()
+    if cur:
+        parts.append(cur)
+
+    for idx, part in enumerate(parts):
+        if idx == 0 and reply_to_message_id:
+            try:
+                bot.send_message(chat_id, part, reply_to_message_id=reply_to_message_id)
+                continue
+            except Exception:
+                pass
+        bot.send_message(chat_id, part)
 
 
 # ---------------------------------------------------------------------------
@@ -559,7 +1156,7 @@ def fetch_youtube_playlist(url: str):
 
 
 # ---------------------------------------------------------------------------
-# File & thumbnail helpers
+# File, thumbnail & ffmpeg conversion helpers
 # ---------------------------------------------------------------------------
 
 def find_downloaded_file(tmpdir: str, preferred_exts=None):
@@ -578,8 +1175,30 @@ def find_downloaded_file(tmpdir: str, preferred_exts=None):
     return max(files, key=lambda p: p.stat().st_size)
 
 
+def probe_duration(fpath: Path):
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(fpath),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        return float(res.stdout.strip())
+    except Exception:
+        return None
+
+
 def prepare_thumbnail(tmpdir: str, info: dict):
-    """Find or fetch audio cover art and convert it to a Telegram-ready JPEG (<=320x320, <=200KB)."""
     src = None
     for p in Path(tmpdir).iterdir():
         if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
@@ -625,10 +1244,127 @@ def prepare_thumbnail(tmpdir: str, info: dict):
     except Exception:
         pass
 
-    # Fallback: use raw JPEG if it already fits
     if src.suffix.lower() in (".jpg", ".jpeg") and 0 < src.stat().st_size <= MAX_THUMB_BYTES:
         return src
     return None
+
+
+def convert_to_video_note(src: Path, out: Path, start: float = None, end: float = None):
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    if start is not None and start > 0:
+        cmd += ["-ss", f"{start:.2f}"]
+    cmd += ["-i", str(src)]
+
+    dur = MAX_VIDEO_NOTE_SEC
+    if start is not None and end is not None:
+        dur = min(MAX_VIDEO_NOTE_SEC, max(0.5, end - start))
+    cmd += ["-t", f"{dur:.2f}"]
+
+    cmd += [
+        "-vf",
+        f"crop='min(iw,ih)':'min(iw,ih)',scale={VIDEO_NOTE_SIZE}:{VIDEO_NOTE_SIZE}",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "27",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "96k",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        str(out),
+    ]
+    subprocess.run(cmd, check=True, timeout=180)
+    actual_dur = probe_duration(out) or dur
+    return min(int(round(actual_dur)), MAX_VIDEO_NOTE_SEC)
+
+
+def convert_to_voice(src: Path, out: Path, start: float = None, end: float = None):
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    if start is not None and start > 0:
+        cmd += ["-ss", f"{start:.2f}"]
+    cmd += ["-i", str(src)]
+    if start is not None and end is not None:
+        dur = max(0.5, end - start)
+        cmd += ["-t", f"{dur:.2f}"]
+    cmd += [
+        "-vn",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "64k",
+        "-vbr",
+        "on",
+        "-compression_level",
+        "6",
+        str(out),
+    ]
+    subprocess.run(cmd, check=True, timeout=120)
+    return probe_duration(out)
+
+
+def clip_video_file(src: Path, out: Path, start: float, end: float):
+    dur = max(0.5, end - start)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{start:.2f}",
+        "-i",
+        str(src),
+        "-t",
+        f"{dur:.2f}",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "25",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        str(out),
+    ]
+    subprocess.run(cmd, check=True, timeout=240)
+    return probe_duration(out) or dur
+
+
+def clip_audio_file(src: Path, out: Path, start: float, end: float):
+    dur = max(0.5, end - start)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{start:.2f}",
+        "-i",
+        str(src),
+        "-t",
+        f"{dur:.2f}",
+        "-vn",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "192k",
+        str(out),
+    ]
+    subprocess.run(cmd, check=True, timeout=120)
+    return probe_duration(out) or dur
 
 
 def youtube_video_format(quality: str) -> str:
@@ -641,42 +1377,130 @@ def youtube_video_format(quality: str) -> str:
     )
 
 
-def send_cached_if_available(chat_id: int, status_id: int, cache_key: str) -> bool:
+def platform_video_format(platform: str, quality: str = "720") -> str:
+    if platform in ("tiktok", "instagram"):
+        return "best[ext=mp4]/best"
+    return youtube_video_format(quality)
+
+
+def fetch_source_file(tmpdir: str, url: str = None, platform: str = None, file_id: str = None, prefer_audio: bool = False, updater: ProgressUpdater = None):
+    """Download source media either from Telegram file_id (<=19MB) or via yt-dlp."""
+    if file_id:
+        try:
+            tg_file = bot.get_file(file_id)
+            fsize = getattr(tg_file, "file_size", None) or 0
+            if fsize and fsize <= MAX_GET_FILE_BYTES:
+                if updater:
+                    updater.set_text("Получаю файл из Telegram...", force=True)
+                data = bot.download_file(tg_file.file_path)
+                ext = Path(tg_file.file_path).suffix or (".mp3" if prefer_audio else ".mp4")
+                out = Path(tmpdir) / f"tg_src{ext}"
+                out.write_bytes(data)
+                if out.stat().st_size > 0:
+                    return out, {}
+        except Exception:
+            pass
+
+    if not url:
+        return None, {}
+
+    outtmpl = os.path.join(tmpdir, "src_%(id)s.%(ext)s")
+    if prefer_audio:
+        fmt = "bestaudio/best"
+    else:
+        fmt = platform_video_format(platform or detect_platform(url) or "youtube", "720")
+
+    ydl_opts = {
+        "outtmpl": outtmpl,
+        "format": fmt,
+        "merge_output_format": "mp4" if not prefer_audio else None,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 30,
+        "retries": 2,
+        "max_filesize": MAX_BYTES,
+    }
+    if prefer_audio:
+        ydl_opts.pop("merge_output_format", None)
+    if updater:
+        ydl_opts["progress_hooks"] = [updater.hook]
+
+    with YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        if info and "entries" in info and info["entries"]:
+            info = info["entries"][0]
+
+    preferred = (".mp3", ".m4a", ".opus", ".ogg", ".webm") if prefer_audio else (".mp4", ".mkv", ".webm", ".mov")
+    fpath = find_downloaded_file(tmpdir, preferred)
+    return fpath, (info or {})
+
+
+def send_cached_if_available(chat_id: int, status_id: int, cache_key: str, url: str = None, platform: str = None) -> bool:
     cached = db_get_file(cache_key)
     if not cached:
         return False
     try:
-        if cached["kind"] == "video":
+        kind = cached["kind"]
+        if kind == "video":
             bot.send_chat_action(chat_id, "upload_video")
+            kb = build_video_actions_markup(url=url, platform=platform, file_id=cached["file_id"], cache_key=cache_key)
             bot.send_video(
                 chat_id,
                 cached["file_id"],
                 caption=cached["title"] or None,
                 duration=cached["duration"] or None,
                 supports_streaming=True,
+                reply_markup=kb,
+                timeout=120,
+            )
+        elif kind == "video_note":
+            bot.send_chat_action(chat_id, "record_video_note")
+            bot.send_video_note(
+                chat_id,
+                cached["file_id"],
+                duration=cached["duration"] or None,
+                length=VIDEO_NOTE_SIZE,
+                timeout=120,
+            )
+        elif kind == "voice":
+            bot.send_chat_action(chat_id, "upload_voice")
+            bot.send_voice(
+                chat_id,
+                cached["file_id"],
+                caption=cached["title"] or None,
+                duration=cached["duration"] or None,
                 timeout=120,
             )
         else:
             bot.send_chat_action(chat_id, "upload_audio")
+            kb = build_audio_actions_markup(
+                title=cached["title"],
+                performer=cached["performer"],
+                url=url,
+                file_id=cached["file_id"],
+                cache_key=cache_key,
+            )
             bot.send_audio(
                 chat_id,
                 cached["file_id"],
                 title=cached["title"] or None,
                 performer=cached["performer"] or None,
                 duration=cached["duration"] or None,
+                reply_markup=kb,
                 timeout=120,
             )
+        db_inc_counter("cache_hits")
         if status_id:
             safe_delete_message(chat_id, status_id)
         return True
     except Exception:
-        # Stale/invalid file_id — remove from cache and re-download
         db_delete_file(cache_key)
         return False
 
 
 # ---------------------------------------------------------------------------
-# Downloaders
+# Downloaders & converters
 # ---------------------------------------------------------------------------
 
 def download_and_send_video(
@@ -688,7 +1512,7 @@ def download_and_send_video(
 ):
     norm_url = normalize_cache_url(url)
     cache_key = f"v:{platform}:{quality}:{norm_url}"
-    if send_cached_if_available(chat_id, status_id, cache_key):
+    if send_cached_if_available(chat_id, status_id, cache_key, url=url, platform=platform):
         return
 
     label = f"Скачиваю видео ({quality}p)..." if platform == "youtube" else "Скачиваю видео..."
@@ -696,7 +1520,7 @@ def download_and_send_video(
     tmpdir = tempfile.mkdtemp(prefix="tgdl_v_")
     try:
         outtmpl = os.path.join(tmpdir, "%(title).60s.%(ext)s")
-        fmt = "best[ext=mp4]/best" if platform == "tiktok" else youtube_video_format(quality)
+        fmt = platform_video_format(platform, quality)
         ydl_opts = {
             "outtmpl": outtmpl,
             "format": fmt,
@@ -711,15 +1535,19 @@ def download_and_send_video(
         }
         with YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
+            if info and "entries" in info and info["entries"]:
+                info = info["entries"][0]
 
-        fpath = find_downloaded_file(tmpdir, (".mp4", ".mkv", ".webm"))
+        fpath = find_downloaded_file(tmpdir, (".mp4", ".mkv", ".webm", ".mov"))
         if not fpath:
             updater.stop()
+            db_inc_counter("downloads_err")
             safe_edit_text(chat_id, status_id, "Не удалось скачать видео.")
             return
 
         if fpath.stat().st_size > MAX_BYTES:
             updater.stop()
+            db_inc_counter("downloads_err")
             hint = " Попробуй выбрать качество ниже (360p/720p) или аудио." if platform == "youtube" else ""
             safe_edit_text(
                 chat_id,
@@ -728,14 +1556,15 @@ def download_and_send_video(
             )
             return
 
-        title = (info.get("title") or "").strip()[:200]
-        duration = info.get("duration")
-        width = info.get("width")
-        height = info.get("height")
+        title = ((info or {}).get("title") or "").strip()[:200]
+        duration = (info or {}).get("duration")
+        width = (info or {}).get("width")
+        height = (info or {}).get("height")
 
         updater.set_text("Отправляю видео в Telegram...", force=True)
         updater.stop()
         bot.send_chat_action(chat_id, "upload_video")
+        kb = build_video_actions_markup(url=url, platform=platform, cache_key=cache_key)
         with open(fpath, "rb") as f:
             sent = bot.send_video(
                 chat_id,
@@ -745,13 +1574,25 @@ def download_and_send_video(
                 width=int(width) if width else None,
                 height=int(height) if height else None,
                 supports_streaming=True,
+                reply_markup=kb,
                 timeout=180,
             )
         if sent and getattr(sent, "video", None) and sent.video.file_id:
-            db_set_file(cache_key, "video", sent.video.file_id, title=title or None, duration=duration)
+            fid = sent.video.file_id
+            db_set_file(cache_key, "video", fid, title=title or None, duration=duration)
+            # Update inline buttons with file_id so conversions can avoid re-downloading
+            try:
+                kb_with_fid = build_video_actions_markup(
+                    url=url, platform=platform, file_id=fid, cache_key=cache_key
+                )
+                bot.edit_message_reply_markup(chat_id, sent.message_id, reply_markup=kb_with_fid)
+            except Exception:
+                pass
+        db_inc_counter("downloads_ok")
         safe_delete_message(chat_id, status_id)
     except Exception as e:
         updater.stop()
+        db_inc_counter("downloads_err")
         msg = str(e)
         if "File is larger than max-filesize" in msg:
             hint = " Попробуй выбрать качество ниже (360p/720p) или аудио." if platform == "youtube" else ""
@@ -772,6 +1613,7 @@ def download_and_send_audio(
     cache_key: str = None,
     show_progress: bool = True,
     delete_status: bool = True,
+    add_buttons: bool = True,
 ) -> bool:
     if not cache_key:
         if is_search:
@@ -779,19 +1621,31 @@ def download_and_send_audio(
         else:
             cache_key = f"a:url:{normalize_cache_url(target)}"
 
-    # Check cache first
     cached = db_get_file(cache_key)
     if cached:
         try:
             bot.send_chat_action(chat_id, "upload_audio")
+            kb = (
+                build_audio_actions_markup(
+                    title=cached["title"],
+                    performer=cached["performer"],
+                    url=None if is_search else target,
+                    file_id=cached["file_id"],
+                    cache_key=cache_key,
+                )
+                if add_buttons
+                else None
+            )
             bot.send_audio(
                 chat_id,
                 cached["file_id"],
                 title=cached["title"] or None,
                 performer=cached["performer"] or None,
                 duration=cached["duration"] or None,
+                reply_markup=kb,
                 timeout=120,
             )
+            db_inc_counter("cache_hits")
             if delete_status and status_id:
                 safe_delete_message(chat_id, status_id)
             return True
@@ -830,12 +1684,14 @@ def download_and_send_audio(
 
         fpath = find_downloaded_file(tmpdir, (".mp3", ".m4a", ".opus", ".ogg", ".webm"))
         if not fpath:
+            db_inc_counter("downloads_err")
             if updater:
                 updater.stop()
                 safe_edit_text(chat_id, status_id, "Не удалось скачать аудио.")
             return False
 
         if fpath.stat().st_size > MAX_BYTES:
+            db_inc_counter("downloads_err")
             if updater:
                 updater.stop()
                 safe_edit_text(
@@ -856,11 +1712,22 @@ def download_and_send_audio(
             updater.stop()
 
         bot.send_chat_action(chat_id, "upload_audio")
+        kb = (
+            build_audio_actions_markup(
+                title=title,
+                performer=performer,
+                url=None if is_search else target,
+                cache_key=cache_key,
+            )
+            if add_buttons
+            else None
+        )
         with open(fpath, "rb") as af:
             kwargs = {
                 "title": title or None,
                 "performer": performer or None,
                 "duration": int(duration) if duration else None,
+                "reply_markup": kb,
                 "timeout": 180,
             }
             if thumb_path and thumb_path.exists():
@@ -871,19 +1738,34 @@ def download_and_send_audio(
                 sent = bot.send_audio(chat_id, af, **kwargs)
 
         if sent and getattr(sent, "audio", None) and sent.audio.file_id:
+            fid = sent.audio.file_id
             db_set_file(
                 cache_key,
                 "audio",
-                sent.audio.file_id,
+                fid,
                 title=title or None,
                 performer=performer or None,
                 duration=duration,
             )
+            if add_buttons:
+                try:
+                    kb_with_fid = build_audio_actions_markup(
+                        title=title,
+                        performer=performer,
+                        url=None if is_search else target,
+                        file_id=fid,
+                        cache_key=cache_key,
+                    )
+                    bot.edit_message_reply_markup(chat_id, sent.message_id, reply_markup=kb_with_fid)
+                except Exception:
+                    pass
 
+        db_inc_counter("downloads_ok")
         if delete_status and status_id:
             safe_delete_message(chat_id, status_id)
         return True
     except Exception as e:
+        db_inc_counter("downloads_err")
         if updater:
             updater.stop()
             safe_edit_text(chat_id, status_id, f"Ошибка при скачивании аудио: {str(e)[:200]}")
@@ -891,6 +1773,236 @@ def download_and_send_audio(
     finally:
         if updater:
             updater.stop()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def download_and_send_video_note(
+    chat_id: int,
+    status_id: int,
+    url: str = None,
+    platform: str = None,
+    file_id: str = None,
+    start: float = None,
+    end: float = None,
+):
+    is_clip = start is not None and end is not None
+    cache_key = None
+    if url and not is_clip:
+        cache_key = f"vn:{normalize_cache_url(url)}"
+        if send_cached_if_available(chat_id, status_id, cache_key, url=url, platform=platform):
+            return
+
+    updater = ProgressUpdater(chat_id, status_id, prefix="Готовлю кружочек...")
+    tmpdir = tempfile.mkdtemp(prefix="tgdl_vn_")
+    try:
+        src, info = fetch_source_file(
+            tmpdir, url=url, platform=platform, file_id=file_id, prefer_audio=False, updater=updater
+        )
+        if not src or not src.exists():
+            updater.stop()
+            db_inc_counter("downloads_err")
+            safe_edit_text(chat_id, status_id, "Не удалось получить видео для кружочка.")
+            return
+
+        updater.set_text("Обрезаю 1:1 и конвертирую в кружочек...", force=True)
+        out = Path(tmpdir) / "video_note.mp4"
+        dur = convert_to_video_note(src, out, start=start, end=end)
+
+        if not out.exists() or out.stat().st_size == 0:
+            updater.stop()
+            db_inc_counter("downloads_err")
+            safe_edit_text(chat_id, status_id, "Не удалось конвертировать видео в кружочек.")
+            return
+
+        if out.stat().st_size > MAX_BYTES:
+            updater.stop()
+            db_inc_counter("downloads_err")
+            safe_edit_text(chat_id, status_id, "Кружочек получился больше 50 МБ.")
+            return
+
+        updater.set_text("Отправляю кружочек...", force=True)
+        updater.stop()
+        bot.send_chat_action(chat_id, "record_video_note")
+        with open(out, "rb") as f:
+            sent = bot.send_video_note(
+                chat_id,
+                f,
+                duration=int(dur) if dur else None,
+                length=VIDEO_NOTE_SIZE,
+                timeout=180,
+            )
+        if cache_key and sent and getattr(sent, "video_note", None) and sent.video_note.file_id:
+            db_set_file(
+                cache_key,
+                "video_note",
+                sent.video_note.file_id,
+                title=((info or {}).get("title") or "")[:100] or None,
+                duration=dur,
+            )
+        db_inc_counter("clips_ok" if is_clip else "downloads_ok")
+        safe_delete_message(chat_id, status_id)
+    except Exception as e:
+        updater.stop()
+        db_inc_counter("downloads_err")
+        safe_edit_text(chat_id, status_id, f"Ошибка при создании кружочка: {str(e)[:200]}")
+    finally:
+        updater.stop()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def download_and_send_voice(
+    chat_id: int,
+    status_id: int,
+    url: str = None,
+    platform: str = None,
+    file_id: str = None,
+    start: float = None,
+    end: float = None,
+    prefer_audio: bool = True,
+):
+    is_clip = start is not None and end is not None
+    cache_key = None
+    if url and not is_clip:
+        cache_key = f"vo:{normalize_cache_url(url)}"
+        if send_cached_if_available(chat_id, status_id, cache_key, url=url, platform=platform):
+            return
+
+    updater = ProgressUpdater(chat_id, status_id, prefix="Готовлю голосовое...")
+    tmpdir = tempfile.mkdtemp(prefix="tgdl_vo_")
+    try:
+        src, info = fetch_source_file(
+            tmpdir, url=url, platform=platform, file_id=file_id, prefer_audio=prefer_audio, updater=updater
+        )
+        if not src or not src.exists():
+            updater.stop()
+            db_inc_counter("downloads_err")
+            safe_edit_text(chat_id, status_id, "Не удалось получить аудио для голосового.")
+            return
+
+        updater.set_text("Конвертирую в голосовое (OGG/Opus)...", force=True)
+        out = Path(tmpdir) / "voice.ogg"
+        dur = convert_to_voice(src, out, start=start, end=end)
+
+        if not out.exists() or out.stat().st_size == 0:
+            updater.stop()
+            db_inc_counter("downloads_err")
+            safe_edit_text(chat_id, status_id, "Не удалось конвертировать в голосовое.")
+            return
+
+        if out.stat().st_size > MAX_BYTES:
+            updater.stop()
+            db_inc_counter("downloads_err")
+            safe_edit_text(chat_id, status_id, "Голосовое получилось больше 50 МБ.")
+            return
+
+        title = ((info or {}).get("title") or "").strip()[:100]
+        updater.set_text("Отправляю голосовое...", force=True)
+        updater.stop()
+        bot.send_chat_action(chat_id, "upload_voice")
+        with open(out, "rb") as f:
+            sent = bot.send_voice(
+                chat_id,
+                f,
+                duration=int(dur) if dur else None,
+                timeout=180,
+            )
+        if cache_key and sent and getattr(sent, "voice", None) and sent.voice.file_id:
+            db_set_file(cache_key, "voice", sent.voice.file_id, title=title or None, duration=dur)
+        db_inc_counter("clips_ok" if is_clip else "downloads_ok")
+        safe_delete_message(chat_id, status_id)
+    except Exception as e:
+        updater.stop()
+        db_inc_counter("downloads_err")
+        safe_edit_text(chat_id, status_id, f"Ошибка при создании голосового: {str(e)[:200]}")
+    finally:
+        updater.stop()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def download_and_send_clip(
+    chat_id: int,
+    status_id: int,
+    url: str,
+    platform: str,
+    start: float,
+    end: float,
+    mode: str = "video",
+):
+    if mode == "vnote":
+        download_and_send_video_note(chat_id, status_id, url=url, platform=platform, start=start, end=end)
+        return
+    if mode == "voice":
+        download_and_send_voice(
+            chat_id, status_id, url=url, platform=platform, start=start, end=end, prefer_audio=True
+        )
+        return
+
+    is_audio = mode == "audio"
+    label = f"Вырезаю {'аудио' if is_audio else 'видео'} {format_duration(start)}–{format_duration(end)}..."
+    updater = ProgressUpdater(chat_id, status_id, prefix=label)
+    tmpdir = tempfile.mkdtemp(prefix="tgdl_cl_")
+    try:
+        src, info = fetch_source_file(
+            tmpdir, url=url, platform=platform, prefer_audio=is_audio, updater=updater
+        )
+        if not src or not src.exists():
+            updater.stop()
+            db_inc_counter("downloads_err")
+            safe_edit_text(chat_id, status_id, "Не удалось скачать исходный файл для обрезки.")
+            return
+
+        updater.set_text(f"Обрезаю {format_duration(start)}–{format_duration(end)}...", force=True)
+        title = ((info or {}).get("title") or "clip").strip()[:100]
+        caption = f"{title} ({format_duration(start)}–{format_duration(end)})"
+
+        if is_audio:
+            out = Path(tmpdir) / "clip.mp3"
+            dur = clip_audio_file(src, out, start, end)
+            if not out.exists() or out.stat().st_size > MAX_BYTES:
+                updater.stop()
+                db_inc_counter("downloads_err")
+                safe_edit_text(chat_id, status_id, "Не удалось сохранить фрагмент аудио (возможно > 50 МБ).")
+                return
+            updater.set_text("Отправляю аудио-фрагмент...", force=True)
+            updater.stop()
+            bot.send_chat_action(chat_id, "upload_audio")
+            with open(out, "rb") as f:
+                bot.send_audio(
+                    chat_id,
+                    f,
+                    title=caption,
+                    performer=((info or {}).get("artist") or (info or {}).get("uploader") or "")[:100] or None,
+                    duration=int(dur) if dur else None,
+                    timeout=180,
+                )
+        else:
+            out = Path(tmpdir) / "clip.mp4"
+            dur = clip_video_file(src, out, start, end)
+            if not out.exists() or out.stat().st_size > MAX_BYTES:
+                updater.stop()
+                db_inc_counter("downloads_err")
+                safe_edit_text(chat_id, status_id, "Не удалось сохранить фрагмент видео (возможно > 50 МБ).")
+                return
+            updater.set_text("Отправляю видео-фрагмент...", force=True)
+            updater.stop()
+            bot.send_chat_action(chat_id, "upload_video")
+            with open(out, "rb") as f:
+                bot.send_video(
+                    chat_id,
+                    f,
+                    caption=caption,
+                    duration=int(dur) if dur else None,
+                    supports_streaming=True,
+                    timeout=180,
+                )
+        db_inc_counter("clips_ok")
+        safe_delete_message(chat_id, status_id)
+    except Exception as e:
+        updater.stop()
+        db_inc_counter("downloads_err")
+        safe_edit_text(chat_id, status_id, f"Ошибка при обрезке: {str(e)[:200]}")
+    finally:
+        updater.stop()
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
@@ -913,6 +2025,7 @@ def download_playlist_tracks(chat_id: int, status_id: int, title: str, tracks: l
             is_search=is_search,
             show_progress=False,
             delete_status=False,
+            add_buttons=False,
         )
         if ok:
             ok_count += 1
@@ -928,27 +2041,94 @@ def download_playlist_tracks(chat_id: int, status_id: int, title: str, tracks: l
 
 
 # ---------------------------------------------------------------------------
-# Queue runner
+# FIFO Download Queue with real-time position notifications (Termux friendly)
 # ---------------------------------------------------------------------------
 
-def run_task(chat_id: int, status_id: int, fn, *args):
-    def worker():
-        acquired = DL_SEMAPHORE.acquire(blocking=False)
-        if not acquired:
+class DownloadQueue:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._queue = deque()
+        self._active = None
+        self._next_id = 1
+        self._worker_started = False
+
+    def _ensure_worker(self):
+        if not self._worker_started:
+            self._worker_started = True
+            t = threading.Thread(target=self._loop, daemon=True)
+            t.start()
+
+    def enqueue(self, chat_id: int, status_id: int, fn, *args) -> int:
+        with self._cond:
+            self._ensure_worker()
+            task = {
+                "id": self._next_id,
+                "chat_id": chat_id,
+                "status_id": status_id,
+                "fn": fn,
+                "args": args,
+            }
+            self._next_id += 1
+            self._queue.append(task)
+            pos = len(self._queue)
+            busy = self._active is not None
+            self._cond.notify()
+
+        if busy or pos > 1:
             safe_edit_text(
                 chat_id,
                 status_id,
-                "Очередь занята, жду завершения предыдущей загрузки...",
+                f"Очередь занята.\nВаша позиция в очереди: #{pos}\nПожалуйста, подождите...",
             )
-            DL_SEMAPHORE.acquire()
-            safe_edit_text(chat_id, status_id, "Скачиваю...")
-        try:
-            fn(chat_id, status_id, *args)
-        finally:
-            DL_SEMAPHORE.release()
+        return pos
 
-    threading.Thread(target=worker, daemon=True).start()
+    def _notify_positions(self, items):
+        for idx, item in enumerate(items, start=1):
+            safe_edit_text(
+                item["chat_id"],
+                item["status_id"],
+                f"Очередь продвинулась.\nВаша позиция в очереди: #{idx}\nПожалуйста, подождите...",
+            )
 
+    def _loop(self):
+        while True:
+            with self._cond:
+                while not self._queue:
+                    self._active = None
+                    self._cond.wait()
+                task = self._queue.popleft()
+                self._active = task
+                remaining = list(self._queue)
+            if remaining:
+                threading.Thread(
+                    target=self._notify_positions,
+                    args=(remaining,),
+                    daemon=True,
+                ).start()
+            try:
+                task["fn"](task["chat_id"], task["status_id"], *task["args"])
+            except Exception as e:
+                print(f"queue task error: {e}", flush=True)
+            finally:
+                with self._cond:
+                    self._active = None
+
+    def size(self):
+        with self._lock:
+            return len(self._queue), self._active is not None
+
+
+DL_QUEUE = DownloadQueue()
+
+
+def run_task(chat_id: int, status_id: int, fn, *args):
+    DL_QUEUE.enqueue(chat_id, status_id, fn, *args)
+
+
+# ---------------------------------------------------------------------------
+# Async non-download handlers (Spotify, playlists, search, lyrics)
+# ---------------------------------------------------------------------------
 
 def handle_spotify(chat_id: int, status_id: int, url: str):
     try:
@@ -964,7 +2144,6 @@ def handle_spotify(chat_id: int, status_id: int, url: str):
         download_and_send_audio(chat_id, status_id, query, is_search=True, cache_key=cache_key)
         return
 
-    # Playlist or album
     tracks = data["tracks"]
     title = data["title"]
     truncated = data.get("truncated", False)
@@ -1033,12 +2212,44 @@ def handle_music_search(chat_id: int, status_id: int, query: str):
     safe_edit_text(chat_id, status_id, "\n".join(lines)[:4000], reply_markup=kb)
 
 
+def handle_lyrics_request(chat_id: int, reply_to_message_id: int, title: str, performer: str):
+    db_inc_counter("lyrics_requests")
+    lyrics, label = fetch_lyrics(title, performer)
+    if not lyrics:
+        try:
+            bot.send_message(
+                chat_id,
+                f"Текст песни не найден: {clean_track_title(title)}",
+                reply_to_message_id=reply_to_message_id,
+            )
+        except Exception:
+            bot.send_message(chat_id, f"Текст песни не найден: {clean_track_title(title)}")
+        return
+    header = f"Текст песни: {label}\n\n"
+    send_long_text(chat_id, header + lyrics, reply_to_message_id=reply_to_message_id)
+
+
 # ---------------------------------------------------------------------------
-# Telegram handlers
+# Menus (link options, clip options, stats, admin panel)
 # ---------------------------------------------------------------------------
 
+def send_short_video_options(m, url: str, platform: str, title: str):
+    key = store_action({"url": url, "platform": platform})
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("Видео", callback_data=f"mv:{key}"),
+        types.InlineKeyboardButton("Аудио", callback_data=f"ma:{key}"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("Кружочек", callback_data=f"mn:{key}"),
+        types.InlineKeyboardButton("Голосовое", callback_data=f"mo:{key}"),
+    )
+    kb.add(types.InlineKeyboardButton("Обрезать (таймкод)", callback_data=f"mc:{key}"))
+    bot.reply_to(m, f"{title} — что сделать?", reply_markup=kb)
+
+
 def send_youtube_options(m, url: str):
-    key = store_action(url)
+    key = store_action({"url": url, "platform": "youtube"})
     list_id = get_youtube_list_id(url)
     kb = types.InlineKeyboardMarkup(row_width=3)
     kb.add(
@@ -1046,19 +2257,213 @@ def send_youtube_options(m, url: str):
         types.InlineKeyboardButton("720p", callback_data=f"yv:720:{key}"),
         types.InlineKeyboardButton("1080p", callback_data=f"yv:1080:{key}"),
     )
-    kb.add(types.InlineKeyboardButton("Аудио (MP3)", callback_data=f"ya:{key}"))
+    kb.add(
+        types.InlineKeyboardButton("Аудио (MP3)", callback_data=f"ya:{key}"),
+        types.InlineKeyboardButton("Голосовое", callback_data=f"mo:{key}"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("Кружочек", callback_data=f"mn:{key}"),
+        types.InlineKeyboardButton("Обрезать (таймкод)", callback_data=f"mc:{key}"),
+    )
     if list_id:
         kb.add(types.InlineKeyboardButton(f"Весь плейлист (до {MAX_PLAYLIST_ITEMS})", callback_data=f"ypl:{key}"))
-    bot.reply_to(m, "Выбери формат и качество:", reply_markup=kb)
+    bot.reply_to(m, "YouTube — выбери формат и качество:", reply_markup=kb)
 
+
+def send_clip_options(chat_id: int, url: str, platform: str, start: float, end: float, reply_to_message_id: int = None):
+    dur = end - start
+    key = store_action({"url": url, "platform": platform, "start": start, "end": end})
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("Видео", callback_data=f"cl:video:{key}"),
+        types.InlineKeyboardButton("Аудио (MP3)", callback_data=f"cl:audio:{key}"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("Кружочек (до 60с)", callback_data=f"cl:vnote:{key}"),
+        types.InlineKeyboardButton("Голосовое", callback_data=f"cl:voice:{key}"),
+    )
+    kb.add(types.InlineKeyboardButton("Отмена", callback_data="cancel"))
+    note = "\n(Кружочек будет обрезан до 60 сек.)" if dur > MAX_VIDEO_NOTE_SEC else ""
+    text = f"Отрезок: {format_duration(start)}–{format_duration(end)} ({format_duration(dur)}){note}\nВыбери формат:"
+    if reply_to_message_id:
+        bot.send_message(chat_id, text, reply_to_message_id=reply_to_message_id, reply_markup=kb)
+    else:
+        bot.send_message(chat_id, text, reply_markup=kb)
+
+
+def format_stats_text(detailed: bool = False) -> str:
+    st = db_stats()
+    q_len, active = DL_QUEUE.size()
+    counts = st["counts"]
+    lines = [
+        "Статистика бота",
+        "",
+        f"Кэш (cache.db): {st['total_cached']} записей ({format_bytes(st['db_size'])})",
+        f"  • Аудио: {counts.get('audio', 0)}",
+        f"  • Видео: {counts.get('video', 0)}",
+        f"  • Кружочки: {counts.get('video_note', 0)}",
+        f"  • Голосовые: {counts.get('voice', 0)}",
+        f"Очередь: {q_len} в ожидании" + (" • идёт загрузка" if active else " • свободна"),
+    ]
+    if detailed:
+        wl_state = "ВКЛ" if st["whitelist_enabled"] else "ВЫКЛ"
+        lines += [
+            "",
+            f"Аптайм: {format_uptime(time.time() - BOT_START_TIME)}",
+            f"Вайтлист: {wl_state} (пользователей: {st['whitelist_count']})",
+            f"Уникальных пользователей: {st['total_users']}",
+            f"Попаданий в кэш: {st['cache_hits']}",
+            f"Успешных загрузок: {st['downloads_ok']} (ошибок: {st['downloads_err']})",
+            f"Обрезок/клипов: {st['clips_ok']}",
+            f"Запросов текстов: {st['lyrics_requests']}",
+        ]
+    return "\n".join(lines)
+
+
+def build_admin_panel():
+    wl_on = is_whitelist_enabled()
+    st = db_stats()
+    q_len, active = DL_QUEUE.size()
+    text = (
+        "Админ-панель\n\n"
+        f"Вайтлист: {'ВКЛ' if wl_on else 'ВЫКЛ'} ({st['whitelist_count']} чел.)\n"
+        f"Кэш: {st['total_cached']} ({format_bytes(st['db_size'])})\n"
+        f"Очередь: {q_len}" + (" (активна)" if active else "") + "\n"
+        f"Пользователей: {st['total_users']}\n"
+        f"Аптайм: {format_uptime(time.time() - BOT_START_TIME)}"
+    )
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton(
+            f"Вайтлист: {'ВЫКЛ' if wl_on else 'ВКЛ'}",
+            callback_data="adm:wl_toggle",
+        ),
+        types.InlineKeyboardButton("Статистика", callback_data="adm:stats"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("+ В вайтлист", callback_data="adm:wl_add"),
+        types.InlineKeyboardButton("Список вайтлиста", callback_data="adm:wl_list"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("Последние юзеры", callback_data="adm:users"),
+        types.InlineKeyboardButton("Очистить кэш", callback_data="adm:clear_confirm"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("Обновить", callback_data="adm:home"),
+        types.InlineKeyboardButton("Закрыть", callback_data="cancel"),
+    )
+    return text, kb
+
+
+def build_whitelist_view():
+    rows = db_whitelist_list()
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    if not rows:
+        text = "Вайтлист пуст.\nАдмин всегда имеет доступ."
+    else:
+        lines = [f"Вайтлист ({len(rows)}):"]
+        for r in rows[:20]:
+            uid = r["user_id"]
+            label_parts = [str(uid)]
+            if r["username"]:
+                label_parts.append(f"@{r['username']}")
+            elif r["first_name"]:
+                label_parts.append(r["first_name"])
+            if r["note"]:
+                label_parts.append(f"({r['note']})")
+            label = " ".join(label_parts)
+            lines.append(f"• {label}")
+            kb.add(types.InlineKeyboardButton(f"Удалить {uid}", callback_data=f"adm:wl_del:{uid}"))
+        text = "\n".join(lines)
+    kb.add(
+        types.InlineKeyboardButton("+ Добавить ID", callback_data="adm:wl_add"),
+        types.InlineKeyboardButton("Назад", callback_data="adm:home"),
+    )
+    return text, kb
+
+
+def build_recent_users_view():
+    users = db_recent_users(10)
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    if not users:
+        text = "Пока нет пользователей."
+    else:
+        lines = ["Последние пользователи:"]
+        for u in users:
+            uid = u["user_id"]
+            in_wl = db_whitelist_contains(uid)
+            mark = " [WL]" if in_wl else (" [ADMIN]" if is_admin(uid) else "")
+            name = f"@{u['username']}" if u["username"] else (u["first_name"] or str(uid))
+            lines.append(f"• {name} (id {uid}) — {u['requests_count']} запр.{mark}")
+            if not is_admin(uid):
+                if in_wl:
+                    kb.add(
+                        types.InlineKeyboardButton(
+                            f"Убрать из WL: {uid}",
+                            callback_data=f"adm:wl_del:{uid}",
+                        )
+                    )
+                else:
+                    kb.add(
+                        types.InlineKeyboardButton(
+                            f"Добавить в WL: {uid}",
+                            callback_data=f"adm:wl_quick_add:{uid}",
+                        )
+                    )
+        text = "\n".join(lines)
+    kb.add(types.InlineKeyboardButton("Назад", callback_data="adm:home"))
+    return text, kb
+
+
+# ---------------------------------------------------------------------------
+# Telegram command & message handlers
+# ---------------------------------------------------------------------------
 
 @bot.message_handler(commands=["start", "help"])
 def cmd_start(m):
+    if m.from_user:
+        db_touch_user(m.from_user)
+    if not is_allowed(m.from_user.id if m.from_user else None) and not is_group_chat(m.chat):
+        bot.reply_to(
+            m,
+            f"Доступ к боту ограничен (включён вайтлист).\nВаш ID: {m.from_user.id if m.from_user else '?'}",
+        )
+        return
     bot.reply_to(m, HELP_TEXT)
+
+
+@bot.message_handler(commands=["stats"])
+def cmd_stats(m):
+    if not check_message_access(m, notify_in_group=True):
+        return
+    detailed = is_admin(m.from_user.id if m.from_user else None)
+    bot.reply_to(m, format_stats_text(detailed=detailed))
+
+
+@bot.message_handler(commands=["clearcache"])
+def cmd_clearcache(m):
+    uid = m.from_user.id if m.from_user else None
+    if not is_admin(uid):
+        bot.reply_to(m, "Эта команда доступна только администратору.")
+        return
+    deleted = db_clear_cache()
+    bot.reply_to(m, f"Кэш очищен. Удалено записей: {deleted}.\nТекущий размер cache.db: {format_bytes(get_db_size_bytes())}")
+
+
+@bot.message_handler(commands=["admin"])
+def cmd_admin(m):
+    uid = m.from_user.id if m.from_user else None
+    if not is_admin(uid):
+        bot.reply_to(m, "Эта команда доступна только администратору.")
+        return
+    text, kb = build_admin_panel()
+    bot.reply_to(m, text, reply_markup=kb)
 
 
 @bot.message_handler(commands=["audio"])
 def cmd_audio(m):
+    if not check_message_access(m, notify_in_group=True):
+        return
     match = URL_RE.search(m.text or "")
     if not match:
         bot.reply_to(m, "Использование: /audio <ссылка>")
@@ -1077,8 +2482,40 @@ def cmd_audio(m):
         run_task(m.chat.id, status.message_id, download_and_send_audio, url, False)
 
 
+@bot.message_handler(commands=["clip"])
+def cmd_clip(m):
+    if not check_message_access(m, notify_in_group=True):
+        return
+    text = m.text or ""
+    match = URL_RE.search(text)
+    if not match:
+        bot.reply_to(m, "Использование: /clip <ссылка> 0:30-1:00")
+        return
+    url = clean_url(match.group(0))
+    platform = detect_platform(url)
+    if not platform:
+        bot.reply_to(m, "Эта ссылка не поддерживается.")
+        return
+
+    rest = text.replace(match.group(0), " ")
+    rng = parse_time_range(rest)
+    if not rng:
+        bot.reply_to(
+            m,
+            "Укажи отрезок времени, например:\n/clip <ссылка> 0:30-1:00",
+        )
+        return
+    start, end = rng
+    if end - start > MAX_CLIP_SEC:
+        bot.reply_to(m, f"Максимальная длина обрезки: {format_duration(MAX_CLIP_SEC)}.")
+        return
+    send_clip_options(m.chat.id, url, platform, start, end, reply_to_message_id=m.message_id)
+
+
 @bot.message_handler(commands=["music"])
 def cmd_music(m):
+    if not check_message_access(m, notify_in_group=True):
+        return
     parts = (m.text or "").split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
         bot.reply_to(m, "Использование: /music <название трека или исполнитель>")
@@ -1092,31 +2529,139 @@ def cmd_music(m):
     ).start()
 
 
+# ---------------------------------------------------------------------------
+# Callback handlers
+# ---------------------------------------------------------------------------
+
 @bot.callback_query_handler(func=lambda c: c.data == "cancel")
 def on_cancel(c):
     bot.answer_callback_query(c.id, "Отменено")
     safe_delete_message(c.message.chat.id, c.message.message_id)
 
 
-@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith(("tv:", "ta:", "yv:", "ya:", "ypl:", "yp:", "sp:", "sr:")))
-def on_callback(c):
+@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("adm:"))
+def on_admin_callback(c):
+    uid = c.from_user.id if c.from_user else None
+    if not is_admin(uid):
+        bot.answer_callback_query(c.id, "Только для администратора.", show_alert=True)
+        return
     data = c.data
     chat_id = c.message.chat.id
     msg_id = c.message.message_id
 
+    if data == "adm:home":
+        bot.answer_callback_query(c.id)
+        text, kb = build_admin_panel()
+        safe_edit_text(chat_id, msg_id, text, reply_markup=kb)
+    elif data == "adm:wl_toggle":
+        new_state = not is_whitelist_enabled()
+        set_whitelist_enabled(new_state)
+        bot.answer_callback_query(c.id, f"Вайтлист {'включён' if new_state else 'выключен'}")
+        text, kb = build_admin_panel()
+        safe_edit_text(chat_id, msg_id, text, reply_markup=kb)
+    elif data == "adm:stats":
+        bot.answer_callback_query(c.id)
+        kb = types.InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            types.InlineKeyboardButton("Обновить", callback_data="adm:stats"),
+            types.InlineKeyboardButton("Назад", callback_data="adm:home"),
+        )
+        safe_edit_text(chat_id, msg_id, format_stats_text(detailed=True), reply_markup=kb)
+    elif data == "adm:wl_list":
+        bot.answer_callback_query(c.id)
+        text, kb = build_whitelist_view()
+        safe_edit_text(chat_id, msg_id, text, reply_markup=kb)
+    elif data == "adm:wl_add":
+        bot.answer_callback_query(c.id)
+        set_user_state(uid, {"type": "wl_add", "panel_msg_id": msg_id, "chat_id": chat_id})
+        bot.send_message(
+            chat_id,
+            "Отправь Telegram ID пользователя для добавления в вайтлист (можно с заметкой: `123456789 Друг`).\nДля отмены отправь /cancel",
+            reply_markup=types.ForceReply(selective=True),
+        )
+    elif data.startswith("adm:wl_del:"):
+        target_id = int(data.split(":", 2)[2])
+        removed = db_whitelist_remove(target_id)
+        bot.answer_callback_query(c.id, "Удалён из вайтлиста" if removed else "Не найден")
+        text, kb = build_whitelist_view()
+        safe_edit_text(chat_id, msg_id, text, reply_markup=kb)
+    elif data.startswith("adm:wl_quick_add:"):
+        target_id = int(data.split(":", 2)[2])
+        db_whitelist_add(target_id)
+        bot.answer_callback_query(c.id, f"{target_id} добавлен в вайтлист")
+        text, kb = build_recent_users_view()
+        safe_edit_text(chat_id, msg_id, text, reply_markup=kb)
+    elif data == "adm:users":
+        bot.answer_callback_query(c.id)
+        text, kb = build_recent_users_view()
+        safe_edit_text(chat_id, msg_id, text, reply_markup=kb)
+    elif data == "adm:clear_confirm":
+        bot.answer_callback_query(c.id)
+        kb = types.InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            types.InlineKeyboardButton("Да, очистить", callback_data="adm:clear_do"),
+            types.InlineKeyboardButton("Отмена", callback_data="adm:home"),
+        )
+        safe_edit_text(chat_id, msg_id, "Точно очистить весь cache.db?", reply_markup=kb)
+    elif data == "adm:clear_do":
+        deleted = db_clear_cache()
+        bot.answer_callback_query(c.id, f"Удалено: {deleted}")
+        text, kb = build_admin_panel()
+        safe_edit_text(chat_id, msg_id, f"Кэш очищен (удалено {deleted}).\n\n{text}", reply_markup=kb)
+
+
+@bot.callback_query_handler(
+    func=lambda c: c.data
+    and c.data.startswith(("mv:", "ma:", "mn:", "mo:", "mc:", "tv:", "ta:", "yv:", "ya:", "ypl:", "yp:", "sp:", "sr:", "vc:", "vv:", "av:", "ly:", "cl:"))
+)
+def on_callback(c):
+    if not check_callback_access(c):
+        return
+    data = c.data
+    chat_id = c.message.chat.id
+    msg_id = c.message.message_id
+    uid = c.from_user.id if c.from_user else None
+
+    # YouTube quality selector: yv:<quality>:<key>
     if data.startswith("yv:"):
         parts = data.split(":", 2)
         if len(parts) != 3:
             bot.answer_callback_query(c.id, "Некорректная кнопка.")
             return
         _, quality, key = parts
-        url = get_action(key)
-        if not url:
+        payload = get_action(key)
+        if not payload:
             bot.answer_callback_query(c.id, "Ссылка устарела, отправь снова.")
             return
+        url = payload["url"] if isinstance(payload, dict) else payload
         bot.answer_callback_query(c.id)
         safe_edit_text(chat_id, msg_id, f"Скачиваю видео ({quality}p)...")
         run_task(chat_id, msg_id, download_and_send_video, url, "youtube", quality)
+        return
+
+    # Clip format selector: cl:<mode>:<key>
+    if data.startswith("cl:"):
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            bot.answer_callback_query(c.id, "Некорректная кнопка.")
+            return
+        _, clip_mode, key = parts
+        payload = get_action(key)
+        if not payload:
+            bot.answer_callback_query(c.id, "Ссылка устарела, отправь снова.")
+            return
+        bot.answer_callback_query(c.id)
+        safe_edit_text(chat_id, msg_id, "Ставлю обрезку в очередь...")
+        run_task(
+            chat_id,
+            msg_id,
+            download_and_send_clip,
+            payload["url"],
+            payload["platform"],
+            payload["start"],
+            payload["end"],
+            clip_mode,
+        )
         return
 
     mode, key = data.split(":", 1)
@@ -1127,20 +2672,112 @@ def on_callback(c):
 
     bot.answer_callback_query(c.id)
 
-    if mode == "tv":
+    # Post-video / post-audio actions (do NOT delete/edit the media message!)
+    if mode == "ly":
+        title = payload.get("title") or ""
+        performer = payload.get("performer") or ""
+        threading.Thread(
+            target=handle_lyrics_request,
+            args=(chat_id, msg_id, title, performer),
+            daemon=True,
+        ).start()
+        return
+
+    if mode == "vc":
+        status = bot.send_message(chat_id, "Готовлю кружочек...", reply_to_message_id=msg_id)
+        run_task(
+            chat_id,
+            status.message_id,
+            download_and_send_video_note,
+            payload.get("url"),
+            payload.get("platform"),
+            payload.get("file_id"),
+        )
+        return
+
+    if mode == "vv":
+        status = bot.send_message(chat_id, "Готовлю голосовое...", reply_to_message_id=msg_id)
+        run_task(
+            chat_id,
+            status.message_id,
+            download_and_send_voice,
+            payload.get("url"),
+            payload.get("platform"),
+            payload.get("file_id"),
+            None,
+            None,
+            False,
+        )
+        return
+
+    if mode == "av":
+        status = bot.send_message(chat_id, "Готовлю голосовое...", reply_to_message_id=msg_id)
+        run_task(
+            chat_id,
+            status.message_id,
+            download_and_send_voice,
+            payload.get("url"),
+            None,
+            payload.get("file_id"),
+            None,
+            None,
+            True,
+        )
+        return
+
+    # Link menu actions
+    url = payload["url"] if isinstance(payload, dict) and "url" in payload else payload
+    platform = payload.get("platform") if isinstance(payload, dict) else None
+
+    if mode == "mc":
+        if uid is None:
+            return
+        set_user_state(
+            uid,
+            {
+                "type": "clip_range",
+                "url": url,
+                "platform": platform or detect_platform(url) or "youtube",
+                "chat_id": chat_id,
+            },
+        )
+        bot.send_message(
+            chat_id,
+            "Отправь отрезок времени в формате `0:30-1:00` (например `0:15-0:45`).\nДля отмены отправь /cancel",
+            reply_to_message_id=msg_id,
+            reply_markup=types.ForceReply(selective=True),
+        )
+        return
+
+    if mode == "mv":
+        plat = platform or detect_platform(url) or "youtube"
+        safe_edit_text(chat_id, msg_id, "Скачиваю видео...")
+        run_task(chat_id, msg_id, download_and_send_video, url, plat, "720")
+    elif mode == "ma":
+        safe_edit_text(chat_id, msg_id, "Скачиваю аудио...")
+        run_task(chat_id, msg_id, download_and_send_audio, url, False)
+    elif mode == "mn":
+        plat = platform or detect_platform(url) or "youtube"
+        safe_edit_text(chat_id, msg_id, "Готовлю кружочек...")
+        run_task(chat_id, msg_id, download_and_send_video_note, url, plat)
+    elif mode == "mo":
+        plat = platform or detect_platform(url) or "youtube"
+        safe_edit_text(chat_id, msg_id, "Готовлю голосовое...")
+        run_task(chat_id, msg_id, download_and_send_voice, url, plat)
+    elif mode == "tv":
         safe_edit_text(chat_id, msg_id, "Скачиваю видео TikTok...")
-        run_task(chat_id, msg_id, download_and_send_video, payload, "tiktok", "720")
+        run_task(chat_id, msg_id, download_and_send_video, url, "tiktok", "720")
     elif mode == "ta":
         safe_edit_text(chat_id, msg_id, "Скачиваю аудио из TikTok...")
-        run_task(chat_id, msg_id, download_and_send_audio, payload, False)
+        run_task(chat_id, msg_id, download_and_send_audio, url, False)
     elif mode in ("ya", "sr"):
         safe_edit_text(chat_id, msg_id, "Скачиваю аудио...")
-        run_task(chat_id, msg_id, download_and_send_audio, payload, False)
+        run_task(chat_id, msg_id, download_and_send_audio, url, False)
     elif mode == "ypl":
         safe_edit_text(chat_id, msg_id, "Получаю список треков плейлиста...")
         threading.Thread(
             target=handle_youtube_playlist,
-            args=(chat_id, msg_id, payload),
+            args=(chat_id, msg_id, url),
             daemon=True,
         ).start()
     elif mode == "yp":
@@ -1151,14 +2788,138 @@ def on_callback(c):
         run_task(chat_id, msg_id, download_playlist_tracks, payload["title"], payload["tracks"], True)
 
 
+# ---------------------------------------------------------------------------
+# Inline mode (@bot_name query)
+# ---------------------------------------------------------------------------
+
+@bot.inline_handler(func=lambda q: True)
+def on_inline_query(q):
+    uid = q.from_user.id if q.from_user else None
+    if not is_allowed(uid):
+        bot.answer_inline_query(q.id, [], cache_time=5, is_personal=True)
+        return
+    if q.from_user:
+        db_touch_user(q.from_user)
+
+    query = (q.query or "").strip()
+    results = []
+    cached_items = db_search_cache(query, limit=15)
+
+    for item in cached_items:
+        rid = hashlib.md5(f"{item['cache_key']}:{item['file_id']}".encode("utf-8")).hexdigest()[:32]
+        kind = item["kind"]
+        title = item["title"]
+        try:
+            if kind == "audio":
+                results.append(
+                    types.InlineQueryResultCachedAudio(
+                        id=rid,
+                        audio_file_id=item["file_id"],
+                    )
+                )
+            elif kind == "video":
+                results.append(
+                    types.InlineQueryResultCachedVideo(
+                        id=rid,
+                        video_file_id=item["file_id"],
+                        title=title[:64] or "Видео",
+                        description="Из кэша",
+                    )
+                )
+            elif kind == "voice":
+                results.append(
+                    types.InlineQueryResultCachedVoice(
+                        id=rid,
+                        voice_file_id=item["file_id"],
+                        title=title[:64] or "Голосовое",
+                    )
+                )
+        except Exception:
+            continue
+
+    # If cache has few matches and user typed a search query, search YouTube quickly
+    if len(results) < 5 and len(query) >= 2:
+        try:
+            found = search_music(query, limit=5)
+            for idx, item in enumerate(found):
+                dur = format_duration(item["duration"])
+                desc = f"{item['channel']} • {dur}".strip(" •") if item["channel"] or dur else "YouTube"
+                rid = hashlib.md5(f"yt:{idx}:{item['url']}".encode("utf-8")).hexdigest()[:32]
+                results.append(
+                    types.InlineQueryResultArticle(
+                        id=rid,
+                        title=item["title"][:64],
+                        description=desc[:100],
+                        input_message_content=types.InputTextMessageContent(
+                            f"{item['title']}\n{item['url']}"
+                        ),
+                    )
+                )
+        except Exception:
+            pass
+
+    try:
+        bot.answer_inline_query(q.id, results[:25], cache_time=10, is_personal=is_whitelist_enabled())
+    except Exception as e:
+        print(f"inline query error: {e}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Text & URL handler (private chats + groups)
+# ---------------------------------------------------------------------------
+
+@bot.message_handler(commands=["cancel"])
+def cmd_cancel(m):
+    if m.from_user and pop_user_state(m.from_user.id):
+        bot.reply_to(m, "Действие отменено.")
+    elif not is_group_chat(m.chat):
+        bot.reply_to(m, "Нет активного действия для отмены.")
+
+
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def on_text(m):
     text = (m.text or "").strip()
     if not text:
         return
+    uid = m.from_user.id if m.from_user else None
+    in_group = is_group_chat(m.chat)
+
+    # Check multi-step user state first
+    if uid is not None:
+        state = get_user_state(uid)
+        if state and state.get("chat_id") == m.chat.id:
+            if state["type"] == "wl_add" and is_admin(uid):
+                pop_user_state(uid)
+                parts = text.split(maxsplit=1)
+                if not parts or not parts[0].isdigit():
+                    bot.reply_to(m, "Ожидался числовой Telegram ID. Попробуй снова через /admin.")
+                    return
+                new_uid = int(parts[0])
+                note = parts[1].strip() if len(parts) > 1 else ""
+                db_whitelist_add(new_uid, note)
+                bot.reply_to(m, f"Пользователь {new_uid} добавлен в вайтлист." + (f" ({note})" if note else ""))
+                return
+
+            if state["type"] == "clip_range":
+                rng = parse_time_range(text)
+                if not rng:
+                    bot.reply_to(m, "Неверный формат. Введи например `0:30-1:00` или /cancel для отмены.")
+                    return
+                start, end = rng
+                if end - start > MAX_CLIP_SEC:
+                    bot.reply_to(m, f"Максимальная длина обрезки: {format_duration(MAX_CLIP_SEC)}.")
+                    return
+                pop_user_state(uid)
+                send_clip_options(m.chat.id, state["url"], state["platform"], start, end, reply_to_message_id=m.message_id)
+                return
 
     match = URL_RE.search(text)
     if not match:
+        # In groups, ignore regular chat messages and unknown commands
+        if in_group:
+            return
+        if not check_message_access(m):
+            return
         if text.startswith("/"):
             bot.reply_to(m, "Неизвестная команда. Напиши /help для списка возможностей.")
             return
@@ -1177,17 +2938,22 @@ def on_text(m):
     url = clean_url(match.group(0))
     platform = detect_platform(url)
     if not platform:
-        bot.reply_to(m, "Поддерживаются TikTok, YouTube, SoundCloud и Spotify.")
+        if not in_group and check_message_access(m):
+            bot.reply_to(
+                m,
+                "Поддерживаются TikTok, Instagram, YouTube (вкл. Shorts), SoundCloud и Spotify.",
+            )
+        return
+
+    if not check_message_access(m, notify_in_group=False):
         return
 
     if platform == "tiktok":
-        key = store_action(url)
-        kb = types.InlineKeyboardMarkup(row_width=2)
-        kb.add(
-            types.InlineKeyboardButton("Видео", callback_data=f"tv:{key}"),
-            types.InlineKeyboardButton("Аудио", callback_data=f"ta:{key}"),
-        )
-        bot.reply_to(m, "TikTok — что скачать?", reply_markup=kb)
+        send_short_video_options(m, url, "tiktok", "TikTok")
+    elif platform == "instagram":
+        send_short_video_options(m, url, "instagram", "Instagram")
+    elif platform == "ytshorts":
+        send_short_video_options(m, url, "ytshorts", "YouTube Shorts")
     elif platform == "youtube":
         if is_youtube_playlist_url(url):
             status = bot.reply_to(m, "Получаю данные плейлиста...")
@@ -1215,6 +2981,10 @@ BOT_COMMANDS = [
     types.BotCommand("help", "Справка по боту"),
     types.BotCommand("music", "Поиск музыки по названию"),
     types.BotCommand("audio", "Скачать аудио по ссылке (MP3)"),
+    types.BotCommand("clip", "Обрезать по таймкоду (0:30-1:00)"),
+    types.BotCommand("stats", "Статистика и размер кэша"),
+    types.BotCommand("admin", "Админ-панель"),
+    types.BotCommand("clearcache", "Очистить кэш (админ)"),
 ]
 
 
@@ -1226,7 +2996,8 @@ def register_bot_commands():
 
 
 if __name__ == "__main__":
+    cleanup_stale_tempdirs()
     init_cache_db()
     register_bot_commands()
-    print("media bot started", flush=True)
+    print(f"media bot started (admin={ADMIN_ID})", flush=True)
     bot.infinity_polling(skip_pending=True)
