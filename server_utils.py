@@ -30,7 +30,16 @@ SECRET_ENV_KEYS = ("BOT_TOKEN", "PANEL_PIN")
 _DB_WRITE_LOCK = threading.Lock()
 
 
+_TERMUX_API_BACKOFF = {}  # cmd -> monotonic timestamp until skip
+_TERMUX_API_BACKOFF_SEC = 300
+
+
 def _run_cmd(args, timeout: int = 5, cwd=None):
+    cmd_name = args[0] if args else ""
+    if cmd_name.startswith("termux-"):
+        skip_until = _TERMUX_API_BACKOFF.get(cmd_name, 0)
+        if skip_until and time.monotonic() < skip_until:
+            return None, "", ""
     try:
         res = subprocess.run(
             args,
@@ -41,8 +50,16 @@ def _run_cmd(args, timeout: int = 5, cwd=None):
             errors="replace",
             timeout=timeout,
         )
+        if cmd_name.startswith("termux-") and res.returncode == 0:
+            _TERMUX_API_BACKOFF.pop(cmd_name, None)
         return res.returncode, res.stdout.strip(), res.stderr.strip()
-    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        if cmd_name.startswith("termux-"):
+            _TERMUX_API_BACKOFF[cmd_name] = time.monotonic() + _TERMUX_API_BACKOFF_SEC
+        return None, "", ""
+    except (FileNotFoundError, OSError):
+        if cmd_name.startswith("termux-"):
+            _TERMUX_API_BACKOFF[cmd_name] = time.monotonic() + _TERMUX_API_BACKOFF_SEC
         return None, "", ""
 
 
@@ -188,7 +205,7 @@ def write_env_updates(updates: dict) -> dict:
 
 
 def get_battery_info() -> dict:
-    rc, out, _ = _run_cmd(["termux-battery-status"], timeout=3)
+    rc, out, _ = _run_cmd(["termux-battery-status"], timeout=2)
     if rc == 0 and out:
         try:
             data = json.loads(out)
@@ -332,7 +349,7 @@ def get_network_info(panel_port: int = 8080) -> dict:
     except Exception:
         user = "termux"
     wifi = None
-    rc, out, _ = _run_cmd(["termux-wifi-connectioninfo"], timeout=2)
+    rc, out, _ = _run_cmd(["termux-wifi-connectioninfo"], timeout=1.5)
     if rc == 0 and out:
         try:
             data = json.loads(out)

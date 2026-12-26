@@ -22,7 +22,8 @@ from yt_dlp import YoutubeDL
 
 try:
     import server_utils
-except Exception:
+except Exception as _su_err:
+    print(f"failed to import server_utils: {_su_err}", flush=True)
     server_utils = None
 
 TOKEN = os.environ["BOT_TOKEN"]
@@ -782,6 +783,7 @@ def safe_edit_text(chat_id: int, message_id: int, text: str, reply_markup=None):
         msg = str(e).lower()
         if "message is not modified" in msg:
             return
+        print(f"safe_edit_text error: {e}", flush=True)
 
 
 def safe_delete_message(chat_id: int, message_id: int):
@@ -2872,9 +2874,19 @@ def on_admin_callback(c):
             reply_markup=types.ForceReply(selective=True),
         )
     elif data == "adm:server":
-        bot.answer_callback_query(c.id)
-        text, kb = build_server_panel()
-        safe_edit_text(chat_id, msg_id, text, reply_markup=kb)
+        bot.answer_callback_query(c.id, "Загружаю статус...")
+
+        def _show_server():
+            try:
+                text, kb = build_server_panel()
+            except Exception as e:
+                print(f"build_server_panel error: {e}", flush=True)
+                text = f"Ошибка получения статуса сервера:\n{e}"
+                kb = types.InlineKeyboardMarkup(row_width=1)
+                kb.add(types.InlineKeyboardButton("Назад", callback_data="adm:home"))
+            safe_edit_text(chat_id, msg_id, text, reply_markup=kb)
+
+        threading.Thread(target=_show_server, daemon=True).start()
     elif data == "adm:srv_restart":
         if server_utils is None:
             bot.answer_callback_query(c.id, "server_utils.py не найден")
