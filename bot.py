@@ -82,6 +82,8 @@ URL_RE = re.compile(r"https?://[^\s]+", re.IGNORECASE)
 TIMECODE_RANGE_RE = re.compile(
     r"(\d+(?::\d{1,2}){0,2})\s*[-–—]\s*(\d+(?::\d{1,2}){0,2})"
 )
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+YOUTUBE_FALLBACK_CLIENTS = ("android", "web_safari", "ios", "tv_samsung")
 
 TRACKING_PARAMS = {
     "si",
@@ -1119,6 +1121,93 @@ def send_long_text(chat_id: int, text: str, reply_to_message_id: int = None):
 # Search & YouTube playlist helpers
 # ---------------------------------------------------------------------------
 
+def strip_ansi(text: str) -> str:
+    return ANSI_ESCAPE_RE.sub("", text or "").strip()
+
+
+def format_ytdlp_error(err) -> str:
+    msg = strip_ansi(str(err))
+    msg = re.sub(r"\s+", " ", msg).strip()
+    if "403" in msg and "forbidden" in msg.lower():
+        return (
+            "HTTP Error 403: Forbidden. "
+            "YouTube отклонил запрос — попробуй позже или обнови yt-dlp (/admin → Сервер)."
+        )
+    return msg[:200]
+
+
+def _is_403_error(err: Exception) -> bool:
+    msg = strip_ansi(str(err)).lower()
+    return "http error 403" in msg or ("403" in msg and "forbidden" in msg)
+
+
+def _is_youtube_query(query: str) -> bool:
+    q = (query or "").strip().lower()
+    return q.startswith("ytsearch") or "youtube.com" in q or "youtu.be" in q
+
+
+def _get_cookies_file() -> str:
+    env_path = os.environ.get("YTDLP_COOKIES", "").strip()
+    if env_path and os.path.isfile(env_path):
+        return env_path
+    default_path = Path(__file__).with_name("cookies.txt")
+    if default_path.is_file():
+        return str(default_path)
+    return ""
+
+
+def build_ydl_opts(base_opts: dict, player_client: str = None, disable_cache: bool = False) -> dict:
+    opts = dict(base_opts)
+    opts.setdefault("no_color", True)
+    cookies = _get_cookies_file()
+    if cookies and "cookiefile" not in opts:
+        opts["cookiefile"] = cookies
+    if disable_cache:
+        opts["cachedir"] = False
+    if player_client:
+        ea = dict(opts.get("extractor_args") or {})
+        yt_args = dict(ea.get("youtube") or {})
+        yt_args["player_client"] = [player_client]
+        ea["youtube"] = yt_args
+        opts["extractor_args"] = ea
+    return opts
+
+
+def _clear_tmpdir_files(tmpdir: str):
+    if not tmpdir or not os.path.isdir(tmpdir):
+        return
+    for name in os.listdir(tmpdir):
+        path = os.path.join(tmpdir, name)
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+        except Exception:
+            pass
+
+
+def ydl_extract_info_with_fallback(query: str, ydl_opts: dict, download: bool = True, tmpdir: str = None):
+    try:
+        opts = build_ydl_opts(ydl_opts)
+        with YoutubeDL(opts) as ydl:
+            return ydl.extract_info(query, download=download)
+    except Exception as first_err:
+        if not (_is_403_error(first_err) and _is_youtube_query(query)):
+            raise
+        last_err = first_err
+        for client in YOUTUBE_FALLBACK_CLIENTS:
+            try:
+                _clear_tmpdir_files(tmpdir)
+                retry_opts = build_ydl_opts(ydl_opts, player_client=client, disable_cache=True)
+                with YoutubeDL(retry_opts) as ydl:
+                    return ydl.extract_info(query, download=download)
+            except Exception as retry_err:
+                if _is_403_error(retry_err):
+                    last_err = retry_err
+                print(f"yt-dlp fallback client={client} failed: {strip_ansi(str(retry_err))[:160]}", flush=True)
+                continue
+        raise last_err
+
+
 def search_music(query: str, limit: int = 5):
     ydl_opts = {
         "quiet": True,
@@ -1127,8 +1216,7 @@ def search_music(query: str, limit: int = 5):
         "skip_download": True,
         "socket_timeout": 20,
     }
-    with YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+    info = ydl_extract_info_with_fallback(f"ytsearch{limit}:{query}", ydl_opts, download=False)
     entries = (info or {}).get("entries") or []
     results = []
     for entry in entries:
@@ -1165,8 +1253,7 @@ def fetch_youtube_playlist(url: str):
         "playlistend": MAX_PLAYLIST_ITEMS,
         "socket_timeout": 25,
     }
-    with YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(target, download=False)
+    info = ydl_extract_info_with_fallback(target, ydl_opts, download=False)
     if not info:
         raise ValueError("Не удалось получить данные плейлиста.")
     title = (info.get("title") or "Плейлист YouTube").strip()
@@ -1468,10 +1555,9 @@ def fetch_source_file(tmpdir: str, url: str = None, platform: str = None, file_i
     if updater:
         ydl_opts["progress_hooks"] = [updater.hook]
 
-    with YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if info and "entries" in info and info["entries"]:
-            info = info["entries"][0]
+    info = ydl_extract_info_with_fallback(url, ydl_opts, download=True, tmpdir=tmpdir)
+    if info and "entries" in info and info["entries"]:
+        info = info["entries"][0]
 
     preferred = (".mp3", ".m4a", ".opus", ".ogg", ".webm") if prefer_audio else (".mp4", ".mkv", ".webm", ".mov")
     fpath = find_downloaded_file(tmpdir, preferred)
@@ -1575,10 +1661,9 @@ def download_and_send_video(
             "max_filesize": MAX_BYTES,
             "progress_hooks": [updater.hook],
         }
-        with YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if info and "entries" in info and info["entries"]:
-                info = info["entries"][0]
+        info = ydl_extract_info_with_fallback(url, ydl_opts, download=True, tmpdir=tmpdir)
+        if info and "entries" in info and info["entries"]:
+            info = info["entries"][0]
 
         fpath = find_downloaded_file(tmpdir, (".mp4", ".mkv", ".webm", ".mov"))
         if not fpath:
@@ -1635,12 +1720,12 @@ def download_and_send_video(
     except Exception as e:
         updater.stop()
         db_inc_counter("downloads_err")
-        msg = str(e)
+        msg = strip_ansi(str(e))
         if "File is larger than max-filesize" in msg:
             hint = " Попробуй выбрать качество ниже (360p/720p) или аудио." if platform == "youtube" else ""
             text = f"Файл больше 50 МБ, Telegram не позволит отправить его ботом.{hint}"
         else:
-            text = f"Ошибка при скачивании видео: {msg[:200]}"
+            text = f"Ошибка при скачивании видео: {format_ytdlp_error(e)}"
         safe_edit_text(chat_id, status_id, text)
     finally:
         updater.stop()
@@ -1719,10 +1804,9 @@ def download_and_send_audio(
             ydl_opts["progress_hooks"] = [updater.hook]
 
         query = f"ytsearch1:{target}" if is_search else target
-        with YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(query, download=True)
-            if "entries" in info and info["entries"]:
-                info = info["entries"][0]
+        info = ydl_extract_info_with_fallback(query, ydl_opts, download=True, tmpdir=tmpdir)
+        if info and "entries" in info and info["entries"]:
+            info = info["entries"][0]
 
         fpath = find_downloaded_file(tmpdir, (".mp3", ".m4a", ".opus", ".ogg", ".webm"))
         if not fpath:
@@ -1810,7 +1894,7 @@ def download_and_send_audio(
         db_inc_counter("downloads_err")
         if updater:
             updater.stop()
-            safe_edit_text(chat_id, status_id, f"Ошибка при скачивании аудио: {str(e)[:200]}")
+            safe_edit_text(chat_id, status_id, f"Ошибка при скачивании аудио: {format_ytdlp_error(e)}")
         return False
     finally:
         if updater:
@@ -1886,7 +1970,7 @@ def download_and_send_video_note(
     except Exception as e:
         updater.stop()
         db_inc_counter("downloads_err")
-        safe_edit_text(chat_id, status_id, f"Ошибка при создании кружочка: {str(e)[:200]}")
+        safe_edit_text(chat_id, status_id, f"Ошибка при создании кружочка: {format_ytdlp_error(e)}")
     finally:
         updater.stop()
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -1955,7 +2039,7 @@ def download_and_send_voice(
     except Exception as e:
         updater.stop()
         db_inc_counter("downloads_err")
-        safe_edit_text(chat_id, status_id, f"Ошибка при создании голосового: {str(e)[:200]}")
+        safe_edit_text(chat_id, status_id, f"Ошибка при создании голосового: {format_ytdlp_error(e)}")
     finally:
         updater.stop()
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -2042,7 +2126,7 @@ def download_and_send_clip(
     except Exception as e:
         updater.stop()
         db_inc_counter("downloads_err")
-        safe_edit_text(chat_id, status_id, f"Ошибка при обрезке: {str(e)[:200]}")
+        safe_edit_text(chat_id, status_id, f"Ошибка при обрезке: {format_ytdlp_error(e)}")
     finally:
         updater.stop()
         shutil.rmtree(tmpdir, ignore_errors=True)

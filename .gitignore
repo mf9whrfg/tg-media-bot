@@ -7,3 +7,4 @@ cache.db
 cache.db-*
 .running_commit
 .bot_paused
+cookies.txt
