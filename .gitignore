@@ -1,6 +1,9 @@
 .env
 __pycache__/
 deploy.log
+panel.log
+bot.log
 cache.db
 cache.db-*
 .running_commit
+.bot_paused

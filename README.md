@@ -1,8 +1,8 @@
 # tg-media-bot
 
-Telegram-бот для скачивания видео (TikTok, Instagram, YouTube, YouTube Shorts) и музыки (YouTube, YouTube Music, SoundCloud, Spotify) в Termux.
+Telegram-бот для скачивания видео (TikTok, Instagram, YouTube, YouTube Shorts) и музыки (YouTube, YouTube Music, SoundCloud, Spotify) в Termux с веб-панелью управления сервером (PWA).
 
-Возможности:
+Возможности бота:
 - TikTok / Instagram (Reels, Stories, посты) / YouTube Shorts: видео, аудио, кружочек, голосовое, обрезка по таймкоду
 - YouTube: выбор качества `360p / 720p / 1080p`, аудио MP3, кружочек, голосовое, обрезка по таймкоду
 - Конвертация уже отправленного видео/аудио: кнопки «Как кружочек» (1:1 до 60 сек) и «Как голосовое» (OGG/Opus)
@@ -18,13 +18,41 @@ Telegram-бот для скачивания видео (TikTok, Instagram, YouTu
 - Очистка tracking-параметров в ссылках и прогресс-бар скачивания (~2.5 сек)
 - Локальный SQLite-кэш `file_id` (`cache.db`) для мгновенной повторной отправки
 
+## Веб-панель управления сервером (PWA)
+Работает прямо на телефоне в Termux (`panel.py` + `panel_ui/`, без сторонних pip-зависимостей) по адресу `http://<IP-телефона>:8080`:
+- Заряд и температура батареи, RAM, свободное место, аптайм, Wi-Fi и SSH-команда
+- Запуск, остановка, перезапуск бота и проверка обновлений с GitHub
+- Обновление `yt-dlp`, очистка кэша, wake-lock, запуск SSH
+- Живые логи бота, автодеплоя и панели
+- Настройка `.env` (`BOT_TOKEN`, `ADMIN_ID`, `PANEL_PIN`, `PANEL_PORT`) прямо с ПК/основного телефона
+- Управление вайтлистом пользователей
+- Быстрый терминал для диагностики
+- Можно установить как приложение (PWA) в Chrome / Edge / Safari («Добавить на главный экран» или «Установить приложение»)
+
+Вход защищён `PANEL_PIN` (cookie-сессия с ограничением числа попыток). Дополнительно из любой точки мира управление сервером доступно через `/admin` -> «Сервер (телефон)» в Telegram.
+
+## Быстрая установка на Redmi 9A (Termux)
+Выполни одну команду в Termux (лучше ставить Termux из F-Droid, а не Google Play):
+
+```sh
+pkg install -y curl && curl -fsSL https://raw.githubusercontent.com/mf9whrfg/tg-media-bot/main/setup.sh -o setup.sh && sh setup.sh
+```
+
+Если `setup.sh` спрашивает `BOT_TOKEN`, можно нажать Enter и вставить токен позже через веб-панель с ПК.
+
+## Ручной запуск
 Зависимости на телефоне:
-- `pkg install python ffmpeg git tmux openssh`
+- `pkg install python ffmpeg git tmux openssh curl termux-api`
 - `pip install -r requirements.txt`
 
-Запуск:
 Создать `.env` с `BOT_TOKEN=...` и запустить `sh start-bot.sh`.
 
-Автодеплой:
-`autodeploy.sh` каждые 30 секунд проверяет `origin/main` и при новых коммитах делает `git reset --hard`, при необходимости обновляет `requirements.txt` и перезапускает tmux-сессию `bot`.
-Лог обновлений: `~/bot/deploy.log`.
+## Автодеплой
+`autodeploy.sh` каждые 30 секунд проверяет `origin/main` и при новых коммитах делает `git reset --hard`, при необходимости обновляет `requirements.txt`, копирует `start-bot.sh` в `~/.termux/boot/`, перезапускает tmux-сессию `bot` (если бот не на паузе) и `panel` (если менялись файлы панели).
+Логи: `~/bot/deploy.log` и `~/bot/panel.log`.
+
+## Советы для Redmi 9A / MIUI (чтобы не засыпал)
+1. **Настройки -> Приложения -> Termux -> Контроль активности -> Нет ограничений**.
+2. То же самое для **Termux:Boot** (если установлен из F-Droid для автостарта после перезагрузки).
+3. В списке недавних приложений закрепи Termux замочком.
+4. Для данных батареи и Wi-Fi в панели установи приложение **Termux:API** из F-Droid (пакет `termux-api` уже ставится скриптом `setup.sh`).

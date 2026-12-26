@@ -20,6 +20,11 @@ import telebot
 from telebot import types
 from yt_dlp import YoutubeDL
 
+try:
+    import server_utils
+except Exception:
+    server_utils = None
+
 TOKEN = os.environ["BOT_TOKEN"]
 bot = telebot.TeleBot(TOKEN, parse_mode=None)
 
@@ -2386,12 +2391,99 @@ def build_admin_panel():
     )
     kb.add(
         types.InlineKeyboardButton("Рассылка всем", callback_data="adm:broadcast"),
+        types.InlineKeyboardButton("Сервер (телефон)", callback_data="adm:server"),
     )
     kb.add(
         types.InlineKeyboardButton("Обновить", callback_data="adm:home"),
         types.InlineKeyboardButton("Закрыть", callback_data="cancel"),
     )
     return text, kb
+
+
+def build_server_panel():
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    if server_utils is None:
+        kb.add(types.InlineKeyboardButton("Назад", callback_data="adm:home"))
+        return "Модуль server_utils.py не найден.", kb
+
+    port_raw = os.environ.get("PANEL_PORT") or server_utils.read_env_file().get("PANEL_PORT") or "8080"
+    try:
+        panel_port = int(str(port_raw).strip())
+    except ValueError:
+        panel_port = 8080
+
+    st = server_utils.get_full_status(panel_port)
+    dev = st.get("device", {})
+    bat = st.get("battery", {})
+    mem = st.get("memory", {})
+    disk = st.get("disk", {})
+    sys_info = st.get("system", {})
+    net = st.get("network", {})
+    git = st.get("git", {})
+    svc = st.get("services", {})
+
+    lines = [
+        f"Сервер: {dev.get('model', 'Redmi 9A')} ({dev.get('os', 'Android')})",
+        "",
+    ]
+
+    if bat.get("available"):
+        bat_line = f"Батарея: {bat.get('percentage', '?')}%"
+        bat_status = bat.get("status", "")
+        if bat_status:
+            status_map = {
+                "CHARGING": "заряжается",
+                "FULL": "заряжена",
+                "DISCHARGING": "от батареи",
+                "NOT_CHARGING": "не заряжается",
+            }
+            bat_line += f" ({status_map.get(bat_status, bat_status.lower())})"
+        if bat.get("temperature") is not None:
+            bat_line += f", {bat['temperature']} °C"
+        lines.append(bat_line)
+
+    if mem.get("available"):
+        lines.append(
+            f"RAM: {format_bytes(mem.get('used_bytes', 0))} / {format_bytes(mem.get('total_bytes', 0))} ({mem.get('percent', 0)}%)"
+        )
+
+    lines.append(
+        f"Диск свободно: {format_bytes(disk.get('free_bytes', 0))} из {format_bytes(disk.get('total_bytes', 0))}"
+    )
+
+    if sys_info.get("uptime_sec") is not None:
+        lines.append(f"Аптайм системы: {format_uptime(sys_info['uptime_sec'])}")
+
+    lines += [
+        "",
+        f"Веб-панель: {net.get('panel_url', 'неизвестно')}",
+        f"SSH: {net.get('ssh_cmd', 'неизвестно')}",
+        "",
+        "Сервисы:",
+        f"  bot: {'OK' if svc.get('bot') else ('ПАУЗА' if svc.get('bot_paused') else 'ВЫКЛ')}",
+        f"  deploy: {'OK' if svc.get('deploy') else 'ВЫКЛ'}",
+        f"  panel: {'OK' if svc.get('panel') else 'ВЫКЛ'}",
+        f"  sshd: {'OK' if svc.get('sshd') else 'ВЫКЛ'}",
+        "",
+        f"Код: HEAD {git.get('commit', '?')} / работает {git.get('running_commit', '?')}",
+    ]
+
+    kb.add(
+        types.InlineKeyboardButton("Перезапустить бота", callback_data="adm:srv_restart"),
+        types.InlineKeyboardButton("Обновить с GitHub", callback_data="adm:srv_update"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("Обновить yt-dlp", callback_data="adm:srv_ytdlp"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("Логи бота", callback_data="adm:srv_logs:bot"),
+        types.InlineKeyboardButton("Логи деплоя", callback_data="adm:srv_logs:deploy"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("Обновить", callback_data="adm:server"),
+        types.InlineKeyboardButton("Назад", callback_data="adm:home"),
+    )
+    return "\n".join(lines), kb
 
 
 def build_whitelist_view():
@@ -2779,6 +2871,72 @@ def on_admin_callback(c):
             "Отправь сообщение для рассылки всем пользователям (текст, фото, видео, голосовое и т.д.).\nДля отмены отправь /cancel",
             reply_markup=types.ForceReply(selective=True),
         )
+    elif data == "adm:server":
+        bot.answer_callback_query(c.id)
+        text, kb = build_server_panel()
+        safe_edit_text(chat_id, msg_id, text, reply_markup=kb)
+    elif data == "adm:srv_restart":
+        if server_utils is None:
+            bot.answer_callback_query(c.id, "server_utils.py не найден")
+            return
+        bot.answer_callback_query(c.id, "Перезапускаю бота...")
+        safe_edit_text(chat_id, msg_id, "Перезапускаю бота (2-3 сек)...")
+        server_utils.run_server_action("restart_bot", detached=True)
+    elif data == "adm:srv_update":
+        if server_utils is None:
+            bot.answer_callback_query(c.id, "server_utils.py не найден")
+            return
+        bot.answer_callback_query(c.id, "Проверяю обновления...")
+        safe_edit_text(chat_id, msg_id, "Проверяю обновления на GitHub...")
+
+        def _do_update():
+            res = server_utils.run_server_action("force_update", detached=True)
+            msg_text = res.get("message") if res.get("ok") else f"Ошибка: {res.get('error', 'неизвестно')}"
+            kb = types.InlineKeyboardMarkup(row_width=2)
+            kb.add(
+                types.InlineKeyboardButton("Сервер", callback_data="adm:server"),
+                types.InlineKeyboardButton("Админ-панель", callback_data="adm:home"),
+            )
+            safe_edit_text(chat_id, msg_id, msg_text, reply_markup=kb)
+
+        threading.Thread(target=_do_update, daemon=True).start()
+    elif data == "adm:srv_ytdlp":
+        if server_utils is None:
+            bot.answer_callback_query(c.id, "server_utils.py не найден")
+            return
+        bot.answer_callback_query(c.id, "Обновляю yt-dlp...")
+        safe_edit_text(chat_id, msg_id, "Обновляю yt-dlp (может занять до минуты)...")
+
+        def _do_ytdlp():
+            res = server_utils.run_server_action("update_ytdlp", detached=True)
+            msg_text = res.get("message") if res.get("ok") else f"Ошибка: {res.get('error', 'неизвестно')}"
+            kb = types.InlineKeyboardMarkup(row_width=2)
+            kb.add(
+                types.InlineKeyboardButton("Сервер", callback_data="adm:server"),
+                types.InlineKeyboardButton("Админ-панель", callback_data="adm:home"),
+            )
+            safe_edit_text(chat_id, msg_id, msg_text, reply_markup=kb)
+
+        threading.Thread(target=_do_ytdlp, daemon=True).start()
+    elif data.startswith("adm:srv_logs:"):
+        if server_utils is None:
+            bot.answer_callback_query(c.id, "server_utils.py не найден")
+            return
+        src = data.split(":", 2)[2]
+        if src not in ("bot", "deploy", "panel"):
+            src = "bot"
+        bot.answer_callback_query(c.id)
+        res = server_utils.get_logs(source=src, lines=40)
+        log_text = (res.get("text") or "(пусто)").strip()
+        if len(log_text) > 3500:
+            log_text = "...\n" + log_text[-3490:]
+        title = {"bot": "Логи бота", "deploy": "Логи деплоя", "panel": "Логи панели"}.get(src, "Логи")
+        kb = types.InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            types.InlineKeyboardButton("Обновить", callback_data=f"adm:srv_logs:{src}"),
+            types.InlineKeyboardButton("Назад", callback_data="adm:server"),
+        )
+        safe_edit_text(chat_id, msg_id, f"{title}:\n\n{log_text}", reply_markup=kb)
     elif data.startswith("adm:bc_send:"):
         key = data.split(":", 2)[2]
         payload = get_action(key)

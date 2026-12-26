@@ -1,0 +1,937 @@
+"""Zero-dependency telemetry and control layer for Termux (Redmi 9A) server."""
+
+import getpass
+import json
+import os
+import platform
+import shlex
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+REPO_DIR = Path(__file__).resolve().parent
+ENV_PATH = REPO_DIR / ".env"
+DB_PATH = REPO_DIR / "cache.db"
+DEPLOY_LOG = REPO_DIR / "deploy.log"
+PANEL_LOG = REPO_DIR / "panel.log"
+BOT_LOG = REPO_DIR / "bot.log"
+RUN_COMMIT_FILE = REPO_DIR / ".running_commit"
+BOT_PAUSED_FILE = REPO_DIR / ".bot_paused"
+
+EDITABLE_ENV_KEYS = ("BOT_TOKEN", "ADMIN_ID", "PANEL_PORT", "PANEL_PIN")
+SECRET_ENV_KEYS = ("BOT_TOKEN", "PANEL_PIN")
+
+_DB_WRITE_LOCK = threading.Lock()
+
+
+def _run_cmd(args, timeout: int = 5, cwd=None):
+    try:
+        res = subprocess.run(
+            args,
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return res.returncode, res.stdout.strip(), res.stderr.strip()
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return None, "", ""
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _mask_value(val: str) -> str:
+    if not val:
+        return ""
+    if len(val) <= 6:
+        return "*" * len(val)
+    if ":" in val and len(val) > 16:
+        head, tail = val.split(":", 1)
+        return f"{head}:{tail[:2]}...{tail[-4:]}"
+    return f"{val[:2]}...{val[-2:]}"
+
+
+def read_env_file() -> dict:
+    data = {}
+    if not ENV_PATH.exists():
+        return data
+    try:
+        for raw_line in ENV_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            data[key] = val
+    except OSError:
+        pass
+    return data
+
+
+def read_env_masked() -> dict:
+    env = read_env_file()
+    token = env.get("BOT_TOKEN", "")
+    pin = env.get("PANEL_PIN", "")
+    return {
+        "BOT_TOKEN": {
+            "configured": bool(token),
+            "preview": _mask_value(token),
+        },
+        "ADMIN_ID": env.get("ADMIN_ID", ""),
+        "PANEL_PORT": env.get("PANEL_PORT", "8080") or "8080",
+        "PANEL_PIN": {
+            "configured": bool(pin),
+            "preview": _mask_value(pin),
+        },
+    }
+
+
+def write_env_updates(updates: dict) -> dict:
+    filtered = {}
+    for key in EDITABLE_ENV_KEYS:
+        if key not in updates:
+            continue
+        raw = updates[key]
+        if raw is None:
+            continue
+        val = str(raw).strip()
+        if "\n" in val or "\r" in val:
+            return {"ok": False, "error": f"Недопустимый символ перевода строки в {key}"}
+        if key == "PANEL_PORT" and val:
+            try:
+                port = int(val)
+                if not (1 <= port <= 65535):
+                    raise ValueError
+                val = str(port)
+            except ValueError:
+                return {"ok": False, "error": "Порт должен быть числом от 1 до 65535"}
+        if key == "ADMIN_ID" and val:
+            try:
+                int(val)
+            except ValueError:
+                return {"ok": False, "error": "ADMIN_ID должен быть числом (Telegram ID)"}
+        # Empty secret field preserves existing value unless explicitly cleared
+        if key in SECRET_ENV_KEYS and val == "":
+            continue
+        filtered[key] = val
+
+    if updates.get("CLEAR_PANEL_PIN"):
+        filtered["PANEL_PIN"] = ""
+
+    existing_lines = []
+    if ENV_PATH.exists():
+        try:
+            existing_lines = ENV_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            existing_lines = []
+
+    current_env = read_env_file()
+    changed_keys = [k for k, v in filtered.items() if current_env.get(k, "") != v]
+
+    seen = set()
+    new_lines = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k = stripped.split("=", 1)[0].strip()
+            if k in filtered:
+                if k not in seen:
+                    new_lines.append(f"{k}={filtered[k]}")
+                    seen.add(k)
+                continue
+        new_lines.append(line)
+
+    for k, v in filtered.items():
+        if k not in seen:
+            new_lines.append(f"{k}={v}")
+
+    content = "\n".join(new_lines).rstrip("\n") + "\n"
+    REPO_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".env.tmp.", dir=str(REPO_DIR))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+        if os.name == "posix":
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp_name, ENV_PATH)
+    except Exception as e:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        return {"ok": False, "error": f"Не удалось записать .env: {e}"}
+
+    return {
+        "ok": True,
+        "changed_keys": changed_keys,
+        "env": read_env_masked(),
+    }
+
+
+def get_battery_info() -> dict:
+    rc, out, _ = _run_cmd(["termux-battery-status"], timeout=3)
+    if rc == 0 and out:
+        try:
+            data = json.loads(out)
+            temp = data.get("temperature")
+            return {
+                "available": True,
+                "percentage": data.get("percentage"),
+                "status": data.get("status", "UNKNOWN"),
+                "temperature": round(float(temp), 1) if temp is not None else None,
+                "plugged": data.get("plugged", ""),
+                "health": data.get("health", ""),
+                "source": "termux-api",
+            }
+        except (ValueError, TypeError):
+            pass
+
+    base = Path("/sys/class/power_supply/battery")
+    if base.exists():
+        cap = _read_text(base / "capacity")
+        status = _read_text(base / "status") or "UNKNOWN"
+        temp_raw = _read_text(base / "temp")
+        if cap:
+            try:
+                pct = int(cap)
+            except ValueError:
+                pct = None
+            temp = None
+            if temp_raw:
+                try:
+                    t_val = float(temp_raw)
+                    temp = round(t_val / 10.0, 1) if abs(t_val) > 100 else round(t_val, 1)
+                except ValueError:
+                    temp = None
+            return {
+                "available": True,
+                "percentage": pct,
+                "status": status.upper(),
+                "temperature": temp,
+                "plugged": "",
+                "health": "",
+                "source": "sysfs",
+            }
+
+    return {"available": False}
+
+
+def get_memory_info() -> dict:
+    meminfo = Path("/proc/meminfo")
+    if meminfo.exists():
+        vals = {}
+        try:
+            for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].endswith(":"):
+                    key = parts[0][:-1]
+                    try:
+                        vals[key] = int(parts[1]) * 1024
+                    except ValueError:
+                        pass
+            total = vals.get("MemTotal", 0)
+            avail = vals.get("MemAvailable", vals.get("MemFree", 0))
+            if total > 0:
+                used = max(0, total - avail)
+                return {
+                    "available": True,
+                    "total_bytes": total,
+                    "used_bytes": used,
+                    "free_bytes": avail,
+                    "percent": round(used * 100.0 / total, 1),
+                }
+        except OSError:
+            pass
+    return {
+        "available": False,
+        "total_bytes": 0,
+        "used_bytes": 0,
+        "free_bytes": 0,
+        "percent": 0.0,
+    }
+
+
+def get_disk_info() -> dict:
+    try:
+        usage = shutil.disk_usage(REPO_DIR)
+        pct = round(usage.used * 100.0 / usage.total, 1) if usage.total > 0 else 0.0
+        return {
+            "total_bytes": usage.total,
+            "used_bytes": usage.used,
+            "free_bytes": usage.free,
+            "percent": pct,
+        }
+    except OSError:
+        return {"total_bytes": 0, "used_bytes": 0, "free_bytes": 0, "percent": 0.0}
+
+
+def get_uptime_and_load() -> dict:
+    uptime_sec = None
+    load_avg = None
+    up_file = Path("/proc/uptime")
+    if up_file.exists():
+        raw = _read_text(up_file)
+        if raw:
+            try:
+                uptime_sec = float(raw.split()[0])
+            except (ValueError, IndexError):
+                pass
+    load_file = Path("/proc/loadavg")
+    if load_file.exists():
+        raw = _read_text(load_file)
+        if raw:
+            parts = raw.split()
+            if len(parts) >= 3:
+                load_avg = " ".join(parts[:3])
+    return {
+        "uptime_sec": uptime_sec,
+        "load_avg": load_avg,
+    }
+
+
+def _detect_local_ip() -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        ip = sock.getsockname()[0]
+        if ip:
+            return ip
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except OSError:
+        return "127.0.0.1"
+
+
+def get_network_info(panel_port: int = 8080) -> dict:
+    ip = _detect_local_ip()
+    try:
+        user = os.environ.get("USER") or getpass.getuser()
+    except Exception:
+        user = "termux"
+    wifi = None
+    rc, out, _ = _run_cmd(["termux-wifi-connectioninfo"], timeout=2)
+    if rc == 0 and out:
+        try:
+            data = json.loads(out)
+            if isinstance(data, dict) and data.get("supplicant_state") not in (None, "DISCONNECTED"):
+                ssid = data.get("ssid", "")
+                if isinstance(ssid, str):
+                    ssid = ssid.strip('"')
+                if ssid == "<unknown ssid>":
+                    ssid = ""
+                wifi = {
+                    "ssid": ssid,
+                    "rssi": data.get("rssi"),
+                    "link_speed_mbps": data.get("link_speed_mbps"),
+                }
+        except (ValueError, TypeError):
+            pass
+    return {
+        "ip": ip,
+        "panel_url": f"http://{ip}:{panel_port}",
+        "ssh_cmd": f"ssh {user}@{ip} -p 8022",
+        "wifi": wifi,
+    }
+
+
+def get_device_info() -> dict:
+    rc_m, model, _ = _run_cmd(["getprop", "ro.product.model"], timeout=2)
+    rc_v, android_ver, _ = _run_cmd(["getprop", "ro.build.version.release"], timeout=2)
+    if rc_m == 0 and model:
+        return {
+            "model": model,
+            "os": f"Android {android_ver}" if (rc_v == 0 and android_ver) else "Android",
+            "is_android": True,
+        }
+    return {
+        "model": platform.node() or "Server",
+        "os": f"{platform.system()} {platform.release()}",
+        "is_android": False,
+    }
+
+
+def get_git_info() -> dict:
+    _, commit, _ = _run_cmd(["git", "rev-parse", "--short", "HEAD"], timeout=3, cwd=REPO_DIR)
+    _, subject, _ = _run_cmd(["git", "log", "-1", "--pretty=%s"], timeout=3, cwd=REPO_DIR)
+    _, date_iso, _ = _run_cmd(["git", "log", "-1", "--pretty=%ci"], timeout=3, cwd=REPO_DIR)
+    _, branch, _ = _run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], timeout=3, cwd=REPO_DIR)
+    running_raw = _read_text(RUN_COMMIT_FILE)
+    running_short = running_raw[:7] if running_raw else ""
+    return {
+        "commit": commit or "unknown",
+        "subject": subject or "",
+        "date": date_iso or "",
+        "branch": branch or "main",
+        "running_commit": running_short,
+        "up_to_sync": bool(commit and running_short and commit.startswith(running_short[:7]))
+        or bool(commit and running_short and running_short.startswith(commit[:7])),
+    }
+
+
+def _tmux_has(session: str) -> bool:
+    rc, _, _ = _run_cmd(["tmux", "has-session", "-t", session], timeout=2)
+    return rc == 0
+
+
+def _pgrep_exact(name: str) -> bool:
+    rc, _, _ = _run_cmd(["pgrep", "-x", name], timeout=2)
+    return rc == 0
+
+
+def get_services_status() -> dict:
+    env = read_env_file()
+    token = env.get("BOT_TOKEN") or os.environ.get("BOT_TOKEN", "")
+    return {
+        "bot": _tmux_has("bot"),
+        "deploy": _tmux_has("deploy"),
+        "panel": _tmux_has("panel"),
+        "sshd": _pgrep_exact("sshd"),
+        "bot_paused": BOT_PAUSED_FILE.exists(),
+        "bot_token_configured": bool(token.strip()),
+    }
+
+
+def _get_db_size_bytes() -> int:
+    total = 0
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        p = Path(f"{DB_PATH}{suffix}")
+        if p.exists():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _ensure_db_tables(conn: sqlite3.Connection):
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS file_cache (
+            cache_key TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            file_id TEXT NOT NULL,
+            title TEXT,
+            performer TEXT,
+            duration INTEGER,
+            created_at INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS whitelist (
+            user_id INTEGER PRIMARY KEY,
+            note TEXT,
+            added_at INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            last_seen INTEGER NOT NULL,
+            requests_count INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+
+
+def get_bot_db_stats() -> dict:
+    base = {
+        "db_exists": DB_PATH.exists(),
+        "db_size": _get_db_size_bytes(),
+        "total_cached": 0,
+        "counts": {},
+        "total_users": 0,
+        "whitelist_enabled": False,
+        "whitelist_count": 0,
+        "cache_hits": 0,
+        "downloads_ok": 0,
+        "downloads_err": 0,
+        "clips_ok": 0,
+        "lyrics_requests": 0,
+        "whitelist": [],
+    }
+    if not DB_PATH.exists():
+        return base
+
+    try:
+        uri = f"file:{DB_PATH.as_posix()}?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=2) as conn:
+            tables = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "file_cache" in tables:
+                rows = conn.execute("SELECT kind, COUNT(*) FROM file_cache GROUP BY kind").fetchall()
+                counts = {k: v for k, v in rows}
+                base["counts"] = counts
+                base["total_cached"] = sum(counts.values())
+            if "users" in tables:
+                base["total_users"] = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            if "settings" in tables:
+                settings = dict(conn.execute("SELECT key, value FROM settings").fetchall())
+                base["whitelist_enabled"] = settings.get("whitelist_enabled", "0") == "1"
+                for k in ("cache_hits", "downloads_ok", "downloads_err", "clips_ok", "lyrics_requests"):
+                    try:
+                        base[k] = int(settings.get(k, "0"))
+                    except ValueError:
+                        base[k] = 0
+            if "whitelist" in tables:
+                base["whitelist_count"] = conn.execute("SELECT COUNT(*) FROM whitelist").fetchone()[0]
+                if "users" in tables:
+                    wl_rows = conn.execute(
+                        """
+                        SELECT w.user_id, w.note, w.added_at, u.username, u.first_name
+                        FROM whitelist w
+                        LEFT JOIN users u ON u.user_id = w.user_id
+                        ORDER BY w.added_at DESC
+                        """
+                    ).fetchall()
+                else:
+                    wl_rows = conn.execute(
+                        "SELECT user_id, note, added_at, '', '' FROM whitelist ORDER BY added_at DESC"
+                    ).fetchall()
+                base["whitelist"] = [
+                    {
+                        "user_id": r[0],
+                        "note": r[1] or "",
+                        "added_at": r[2],
+                        "username": r[3] or "",
+                        "first_name": r[4] or "",
+                    }
+                    for r in wl_rows
+                ]
+    except sqlite3.Error:
+        pass
+    return base
+
+
+def manage_whitelist(action: str, user_id=None, note: str = "") -> dict:
+    with _DB_WRITE_LOCK:
+        try:
+            with sqlite3.connect(DB_PATH, timeout=5) as conn:
+                _ensure_db_tables(conn)
+                if action == "toggle":
+                    row = conn.execute("SELECT value FROM settings WHERE key='whitelist_enabled'").fetchone()
+                    cur = row[0] == "1" if row else False
+                    new_val = not cur
+                    conn.execute(
+                        "INSERT OR REPLACE INTO settings (key, value) VALUES ('whitelist_enabled', ?)",
+                        ("1" if new_val else "0",),
+                    )
+                    conn.commit()
+                    msg = "Вайтлист включён" if new_val else "Вайтлист выключен"
+                elif action == "add":
+                    if user_id is None:
+                        return {"ok": False, "error": "Не указан Telegram ID"}
+                    uid = int(user_id)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO whitelist (user_id, note, added_at) VALUES (?, ?, ?)",
+                        (uid, (note or "").strip()[:64], int(time.time())),
+                    )
+                    conn.commit()
+                    msg = f"Пользователь {uid} добавлен в вайтлист"
+                elif action == "remove":
+                    if user_id is None:
+                        return {"ok": False, "error": "Не указан Telegram ID"}
+                    uid = int(user_id)
+                    cur = conn.execute("DELETE FROM whitelist WHERE user_id = ?", (uid,))
+                    conn.commit()
+                    msg = (
+                        f"Пользователь {uid} удалён из вайтлиста"
+                        if cur.rowcount > 0
+                        else f"Пользователь {uid} не найден"
+                    )
+                elif action == "list":
+                    msg = ""
+                else:
+                    return {"ok": False, "error": f"Неизвестное действие: {action}"}
+        except (ValueError, sqlite3.Error) as e:
+            return {"ok": False, "error": f"Ошибка базы данных: {e}"}
+
+    st = get_bot_db_stats()
+    return {
+        "ok": True,
+        "message": msg,
+        "enabled": st["whitelist_enabled"],
+        "items": st["whitelist"],
+    }
+
+
+def get_full_status(panel_port: int = 8080) -> dict:
+    return {
+        "timestamp": int(time.time()),
+        "device": get_device_info(),
+        "battery": get_battery_info(),
+        "memory": get_memory_info(),
+        "disk": get_disk_info(),
+        "system": get_uptime_and_load(),
+        "network": get_network_info(panel_port),
+        "git": get_git_info(),
+        "services": get_services_status(),
+        "bot": get_bot_db_stats(),
+    }
+
+
+def _tail_file(path: Path, lines: int) -> str:
+    if not path.exists():
+        return ""
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(content[-lines:])
+    except OSError:
+        return ""
+
+
+def get_logs(source: str = "bot", lines: int = 120) -> dict:
+    lines = max(10, min(500, int(lines)))
+    src = (source or "bot").lower()
+    if src == "bot":
+        rc, out, _ = _run_cmd(["tmux", "capture-pane", "-pt", "bot", "-S", f"-{lines}"], timeout=3)
+        if rc == 0:
+            trimmed = "\n".join(out.splitlines()[-lines:]).rstrip()
+            return {"ok": True, "source": "bot", "text": trimmed or "Сессия bot запущена, вывод пока пуст."}
+        fallback = _tail_file(BOT_LOG, lines)
+        if fallback:
+            return {"ok": True, "source": "bot", "text": fallback}
+        if BOT_PAUSED_FILE.exists():
+            return {"ok": True, "source": "bot", "text": "Бот остановлен вручную (нажми «Запустить» в панели)."}
+        return {"ok": True, "source": "bot", "text": "tmux-сессия bot не найдена."}
+
+    if src == "deploy":
+        text = _tail_file(DEPLOY_LOG, lines)
+        return {"ok": True, "source": "deploy", "text": text or "Лог автодеплоя пока пуст."}
+
+    if src == "panel":
+        text = _tail_file(PANEL_LOG, lines)
+        return {"ok": True, "source": "panel", "text": text or "Лог веб-панели пока пуст."}
+
+    return {"ok": False, "source": src, "text": f"Неизвестный источник логов: {src}"}
+
+
+def _spawn_detached_sh(script: str):
+    subprocess.Popen(
+        ["nohup", "sh", "-c", script],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _restart_bot_sync():
+    repo_q = shlex.quote(str(REPO_DIR))
+    script = (
+        "tmux kill-session -t bot 2>/dev/null; "
+        "pkill -f 'python.*bot\\.py' 2>/dev/null; "
+        "sleep 1; "
+        f"tmux new -d -s bot 'sh {repo_q}/run.sh'"
+    )
+    return _run_cmd(["sh", "-c", script], timeout=10)
+
+
+def _restart_bot_detached():
+    repo_q = shlex.quote(str(REPO_DIR))
+    script = (
+        "sleep 1; "
+        "tmux kill-session -t bot 2>/dev/null; "
+        "pkill -f 'python.*bot\\.py' 2>/dev/null; "
+        "sleep 1; "
+        f"tmux new -d -s bot 'sh {repo_q}/run.sh'"
+    )
+    _spawn_detached_sh(script)
+
+
+def _restart_panel_detached():
+    repo_q = shlex.quote(str(REPO_DIR))
+    script = (
+        "sleep 1; "
+        "tmux kill-session -t panel 2>/dev/null; "
+        "pkill -f 'python.*panel\\.py' 2>/dev/null; "
+        "sleep 1; "
+        f"tmux new -d -s panel 'sh {repo_q}/run-panel.sh'"
+    )
+    _spawn_detached_sh(script)
+
+
+def _sync_boot_script():
+    src = REPO_DIR / "start-bot.sh"
+    if not src.exists():
+        return
+    boot_dir = Path.home() / ".termux" / "boot"
+    try:
+        boot_dir.mkdir(parents=True, exist_ok=True)
+        dst = boot_dir / "start-bot.sh"
+        shutil.copy2(src, dst)
+        if os.name == "posix":
+            os.chmod(dst, 0o755)
+    except OSError:
+        pass
+
+
+def _chmod_scripts():
+    if os.name != "posix":
+        return
+    for sh_file in REPO_DIR.glob("*.sh"):
+        try:
+            os.chmod(sh_file, 0o755)
+        except OSError:
+            pass
+
+
+def _clear_cache_db() -> int:
+    if not DB_PATH.exists():
+        return 0
+    with _DB_WRITE_LOCK:
+        with sqlite3.connect(DB_PATH, timeout=5) as conn:
+            tables = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "file_cache" not in tables:
+                return 0
+            count = conn.execute("SELECT COUNT(*) FROM file_cache").fetchone()[0]
+            conn.execute("DELETE FROM file_cache")
+            conn.commit()
+            conn.execute("VACUUM")
+            return count
+
+
+def _log_deploy(msg: str):
+    try:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with DEPLOY_LOG.open("a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {msg}\n")
+    except OSError:
+        pass
+
+
+def run_server_action(action: str, detached: bool = False) -> dict:
+    act = (action or "").strip().lower()
+    repo_q = shlex.quote(str(REPO_DIR))
+
+    if act == "start_bot":
+        if BOT_PAUSED_FILE.exists():
+            try:
+                BOT_PAUSED_FILE.unlink()
+            except OSError:
+                pass
+        if _tmux_has("bot"):
+            return {"ok": True, "message": "Бот уже запущен"}
+        rc, _, err = _run_cmd(["tmux", "new", "-d", "-s", "bot", f"sh {repo_q}/run.sh"], timeout=6)
+        if rc == 0:
+            return {"ok": True, "message": "Бот запущен"}
+        return {"ok": False, "error": err or "Не удалось запустить tmux-сессию bot"}
+
+    if act == "stop_bot":
+        try:
+            BOT_PAUSED_FILE.write_text(str(int(time.time())), encoding="utf-8")
+        except OSError:
+            pass
+        _run_cmd(["sh", "-c", "tmux kill-session -t bot 2>/dev/null; pkill -f 'python.*bot\\.py' 2>/dev/null"], timeout=6)
+        return {"ok": True, "message": "Бот остановлен (автозапуск на паузе до следующего запуска)"}
+
+    if act == "restart_bot":
+        if BOT_PAUSED_FILE.exists():
+            try:
+                BOT_PAUSED_FILE.unlink()
+            except OSError:
+                pass
+        if detached:
+            _restart_bot_detached()
+            return {"ok": True, "message": "Бот перезапускается (2-3 сек)"}
+        rc, _, err = _restart_bot_sync()
+        if rc == 0:
+            return {"ok": True, "message": "Бот перезапущен"}
+        return {"ok": False, "error": err or "Не удалось перезапустить бота"}
+
+    if act == "restart_panel":
+        _restart_panel_detached()
+        return {"ok": True, "message": "Веб-панель перезапускается..."}
+
+    if act == "restart_deploy":
+        script = (
+            "tmux kill-session -t deploy 2>/dev/null; "
+            "sleep 1; "
+            f"tmux new -d -s deploy 'sh {repo_q}/autodeploy.sh'"
+        )
+        rc, _, err = _run_cmd(["sh", "-c", script], timeout=8)
+        if rc == 0:
+            return {"ok": True, "message": "Автодеплой перезапущен"}
+        return {"ok": False, "error": err or "Не удалось перезапустить autodeploy"}
+
+    if act == "start_sshd":
+        rc, _, err = _run_cmd(["sshd"], timeout=5)
+        if rc == 0:
+            return {"ok": True, "message": "SSH-сервер запущен (порт 8022)"}
+        if _pgrep_exact("sshd"):
+            return {"ok": True, "message": "SSH-сервер уже работает"}
+        return {"ok": False, "error": err or "Не удалось запустить sshd"}
+
+    if act == "wakelock":
+        rc, _, err = _run_cmd(["termux-wake-lock"], timeout=5)
+        if rc == 0:
+            return {"ok": True, "message": "Wake-Lock активирован (CPU не уснёт)"}
+        return {"ok": False, "error": err or "Команда termux-wake-lock недоступна"}
+
+    if act == "clear_cache":
+        try:
+            deleted = _clear_cache_db()
+            return {"ok": True, "message": f"Кэш очищен (удалено записей: {deleted})"}
+        except sqlite3.Error as e:
+            return {"ok": False, "error": f"Ошибка очистки кэша: {e}"}
+
+    if act == "force_update":
+        rc, _, err = _run_cmd(
+            ["git", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=15", "fetch", "origin", "main"],
+            timeout=30,
+            cwd=REPO_DIR,
+        )
+        if rc != 0:
+            return {"ok": False, "error": f"Ошибка git fetch: {err or 'нет связи с GitHub'}"}
+
+        _, local_sha, _ = _run_cmd(["git", "rev-parse", "HEAD"], timeout=5, cwd=REPO_DIR)
+        _, remote_sha, _ = _run_cmd(["git", "rev-parse", "origin/main"], timeout=5, cwd=REPO_DIR)
+        if not remote_sha:
+            return {"ok": False, "error": "Не удалось определить origin/main"}
+        if local_sha == remote_sha:
+            return {"ok": True, "message": f"Уже последняя версия ({local_sha[:7]})"}
+
+        _, diff_out, _ = _run_cmd(["git", "diff", "--name-only", local_sha, remote_sha], timeout=5, cwd=REPO_DIR)
+        changed = [line.strip() for line in diff_out.splitlines() if line.strip()]
+        req_changed = "requirements.txt" in changed
+        boot_changed = "start-bot.sh" in changed
+        panel_changed = any(
+            p in ("panel.py", "server_utils.py", "run-panel.sh") or p.startswith("panel_ui/")
+            for p in changed
+        )
+        deploy_changed = "autodeploy.sh" in changed
+
+        rc_r, _, err_r = _run_cmd(["git", "reset", "--hard", remote_sha], timeout=15, cwd=REPO_DIR)
+        if rc_r != 0:
+            return {"ok": False, "error": f"Ошибка git reset: {err_r}"}
+
+        _chmod_scripts()
+        notes = [f"Обновлено: {local_sha[:7]} -> {remote_sha[:7]}"]
+        _log_deploy(f"manual update {local_sha[:7]} -> {remote_sha[:7]}")
+
+        if req_changed:
+            rc_p, _, err_p = _run_cmd(
+                [sys.executable, "-m", "pip", "install", "-q", "-U", "-r", str(REPO_DIR / "requirements.txt")],
+                timeout=180,
+                cwd=REPO_DIR,
+            )
+            notes.append("зависимости обновлены" if rc_p == 0 else f"ошибка pip: {err_p[:120]}")
+
+        if boot_changed:
+            _sync_boot_script()
+            notes.append("boot-скрипт обновлён")
+
+        if deploy_changed:
+            _run_cmd(
+                ["sh", "-c", f"tmux kill-session -t deploy 2>/dev/null; sleep 1; tmux new -d -s deploy 'sh {repo_q}/autodeploy.sh'"],
+                timeout=8,
+            )
+            notes.append("autodeploy перезапущен")
+
+        if not BOT_PAUSED_FILE.exists():
+            if detached:
+                _restart_bot_detached()
+            else:
+                _restart_bot_sync()
+            notes.append("бот перезапускается" if detached else "бот перезапущен")
+        else:
+            notes.append("бот на паузе, не перезапущен")
+
+        if panel_changed:
+            _restart_panel_detached()
+            notes.append("панель перезапускается")
+
+        return {"ok": True, "message": "; ".join(notes)}
+
+    if act == "update_ytdlp":
+        rc, out, err = _run_cmd(
+            [sys.executable, "-m", "pip", "install", "-U", "yt-dlp"],
+            timeout=180,
+            cwd=REPO_DIR,
+        )
+        if rc != 0:
+            return {"ok": False, "error": f"Ошибка обновления yt-dlp: {(err or out)[:200]}"}
+        _, ver, _ = _run_cmd([sys.executable, "-m", "yt_dlp", "--version"], timeout=10, cwd=REPO_DIR)
+        ver_str = ver.strip() or "обновлён"
+        if not BOT_PAUSED_FILE.exists():
+            if detached:
+                _restart_bot_detached()
+            else:
+                _restart_bot_sync()
+            return {"ok": True, "message": f"yt-dlp обновлён ({ver_str}), бот перезапущен"}
+        return {"ok": True, "message": f"yt-dlp обновлён ({ver_str})"}
+
+    return {"ok": False, "error": f"Неизвестное действие: {act}"}
+
+
+def run_shell_command(cmd: str, timeout: int = 15) -> dict:
+    cmd = (cmd or "").strip()
+    if not cmd:
+        return {"ok": False, "returncode": -1, "output": "Пустая команда"}
+    if os.name == "nt":
+        args = ["cmd", "/c", cmd]
+    else:
+        args = ["sh", "-c", cmd]
+    try:
+        res = subprocess.run(
+            args,
+            cwd=str(REPO_DIR),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        combined = (res.stdout or "") + (res.stderr or "")
+        if len(combined) > 16000:
+            combined = combined[:16000] + "\n... [вывод обрезан]"
+        return {
+            "ok": res.returncode == 0,
+            "returncode": res.returncode,
+            "output": combined.rstrip() or "(пустой вывод)",
+        }
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "returncode": -1, "output": f"Превышен таймаут ({timeout} сек)"}
+    except Exception as e:
+        return {"ok": False, "returncode": -1, "output": f"Ошибка запуска: {e}"}

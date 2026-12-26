@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#ECEFF3">
+  <title>Redmi 9A — Панель сервера</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- Экран входа по PIN -->
+  <section id="login-view" class="login-screen hidden">
+    <div class="login-plate">
+      <div class="login-brand">
+        <img src="/icon.svg" alt="" width="36" height="36">
+        <div>
+          <h1>Redmi 9A</h1>
+          <p class="muted">Управление сервером tg-media-bot</p>
+        </div>
+      </div>
+      <form id="login-form" autocomplete="off">
+        <label for="pin-input" class="field-label">PIN-код доступа</label>
+        <input
+          id="pin-input"
+          type="password"
+          inputmode="numeric"
+          placeholder="Введи PIN"
+          required
+        >
+        <div id="login-error" class="form-error hidden"></div>
+        <button type="submit" class="btn btn-primary btn-block">Войти</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Основной интерфейс -->
+  <div id="app-view" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <img src="/icon.svg" alt="" width="28" height="28" class="brand-icon">
+        <div class="brand-text">
+          <div class="brand-title">
+            <span id="device-model">Redmi 9A</span>
+            <span id="bot-pill" class="state-pill state-off">
+              <span class="dot"></span>
+              <span id="bot-pill-text">Загрузка</span>
+            </span>
+          </div>
+          <div class="brand-sub">
+            <span id="device-os">Android</span>
+            <span class="sep"></span>
+            <span class="mono" id="git-commit">-------</span>
+          </div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <button id="btn-refresh" type="button" class="btn btn-ghost">Обновить</button>
+        <button id="btn-logout" type="button" class="btn btn-ghost hidden">Выйти</button>
+      </div>
+    </header>
+
+    <div id="token-banner" class="alert-banner hidden">
+      <span>Токен Telegram-бота ещё не задан. Перейди во вкладку «Настройки», вставь <code>BOT_TOKEN</code> и сохрани.</span>
+      <button type="button" class="btn btn-primary btn-sm" data-goto="settings">Открыть настройки</button>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button type="button" class="tab active" data-tab="overview" role="tab" aria-selected="true">Обзор</button>
+      <button type="button" class="tab" data-tab="settings" role="tab" aria-selected="false">Настройки</button>
+      <button type="button" class="tab" data-tab="whitelist" role="tab" aria-selected="false">Вайтлист</button>
+      <button type="button" class="tab" data-tab="terminal" role="tab" aria-selected="false">Терминал</button>
+    </nav>
+
+    <main class="content">
+      <!-- ОБЗОР -->
+      <section id="tab-overview" class="tab-panel active">
+        <div class="telemetry-strip">
+          <div class="metric-cell">
+            <div class="metric-head">
+              <span>Батарея</span>
+              <span id="bat-state" class="muted">--</span>
+            </div>
+            <div class="metric-value" id="bat-pct">--%</div>
+            <div class="meter"><div id="bat-bar" class="meter-fill" style="width:0%"></div></div>
+            <div class="metric-foot" id="bat-foot">Температура --</div>
+          </div>
+
+          <div class="metric-cell">
+            <div class="metric-head">
+              <span>Оперативная память</span>
+              <span id="ram-pct" class="muted">--%</span>
+            </div>
+            <div class="metric-value" id="ram-val">--</div>
+            <div class="meter"><div id="ram-bar" class="meter-fill" style="width:0%"></div></div>
+            <div class="metric-foot" id="ram-foot">Свободно --</div>
+          </div>
+
+          <div class="metric-cell">
+            <div class="metric-head">
+              <span>Хранилище</span>
+              <span id="disk-pct" class="muted">--%</span>
+            </div>
+            <div class="metric-value" id="disk-val">--</div>
+            <div class="meter"><div id="disk-bar" class="meter-fill" style="width:0%"></div></div>
+            <div class="metric-foot" id="disk-foot">Свободно --</div>
+          </div>
+
+          <div class="metric-cell">
+            <div class="metric-head">
+              <span>Сеть и аптайм</span>
+              <span id="uptime-val" class="muted">--</span>
+            </div>
+            <div class="metric-value mono" id="ip-val">--</div>
+            <div class="chip-row">
+              <button type="button" class="copy-chip mono" id="copy-ssh" title="Скопировать SSH команду">ssh --</button>
+            </div>
+            <div class="metric-foot" id="wifi-foot">Wi-Fi не определён</div>
+          </div>
+        </div>
+
+        <div class="deck">
+          <div class="deck-left">
+            <section class="plate">
+              <h2>Управление ботом</h2>
+              <div class="btn-grid-3">
+                <button type="button" class="btn btn-ok" data-action="start_bot">Запустить</button>
+                <button type="button" class="btn btn-primary" data-action="restart_bot">Перезапустить</button>
+                <button type="button" class="btn btn-danger" data-action="stop_bot">Остановить</button>
+              </div>
+              <h3 class="subhead">Обслуживание сервера</h3>
+              <div class="btn-grid-2">
+                <button type="button" class="btn" data-action="force_update">Обновить с GitHub</button>
+                <button type="button" class="btn" data-action="update_ytdlp">Обновить yt-dlp</button>
+                <button type="button" class="btn" data-action="clear_cache" data-confirm="Точно очистить весь кэш cache.db?">Очистить кэш</button>
+                <button type="button" class="btn" data-action="wakelock">Wake-Lock</button>
+                <button type="button" class="btn" data-action="restart_deploy">Перезапуск деплоя</button>
+                <button type="button" class="btn" data-action="start_sshd">Запустить SSH</button>
+              </div>
+            </section>
+
+            <section class="plate">
+              <h2>Сервисы и версия</h2>
+              <div class="service-list">
+                <div class="service-row">
+                  <span class="service-name">Telegram-бот <span class="muted">(bot)</span></span>
+                  <span id="svc-bot" class="badge">off</span>
+                </div>
+                <div class="service-row">
+                  <span class="service-name">Автодеплой <span class="muted">(deploy)</span></span>
+                  <span id="svc-deploy" class="badge">off</span>
+                </div>
+                <div class="service-row">
+                  <span class="service-name">Веб-панель <span class="muted">(panel)</span></span>
+                  <span id="svc-panel" class="badge">off</span>
+                </div>
+                <div class="service-row">
+                  <span class="service-name">SSH-сервер <span class="muted">(8022)</span></span>
+                  <span id="svc-sshd" class="badge">off</span>
+                </div>
+              </div>
+              <div class="kv-grid">
+                <div><span class="muted">Последний коммит</span><span id="git-subject" class="kv-val">--</span></div>
+                <div><span class="muted">Работающий код</span><span id="git-running" class="kv-val mono">--</span></div>
+              </div>
+            </section>
+
+            <section class="plate">
+              <h2>Сводка бота</h2>
+              <div class="stats-grid">
+                <div class="stat-item"><span class="muted">В кэше</span><strong id="st-cached">0</strong></div>
+                <div class="stat-item"><span class="muted">Размер БД</span><strong id="st-dbsize">0 Б</strong></div>
+                <div class="stat-item"><span class="muted">Пользователей</span><strong id="st-users">0</strong></div>
+                <div class="stat-item"><span class="muted">Загрузок</span><strong id="st-dlok">0</strong></div>
+                <div class="stat-item"><span class="muted">Попаданий в кэш</span><strong id="st-hits">0</strong></div>
+                <div class="stat-item"><span class="muted">Ошибок</span><strong id="st-dlerr">0</strong></div>
+              </div>
+            </section>
+          </div>
+
+          <div class="deck-right">
+            <section class="plate plate-logs">
+              <div class="logs-head">
+                <div class="seg-group" role="group" aria-label="Источник логов">
+                  <button type="button" class="seg active" data-log="bot">Бот</button>
+                  <button type="button" class="seg" data-log="deploy">Автодеплой</button>
+                  <button type="button" class="seg" data-log="panel">Панель</button>
+                </div>
+                <div class="logs-actions">
+                  <label class="toggle-inline">
+                    <input type="checkbox" id="log-auto" checked>
+                    <span>Авто</span>
+                  </label>
+                  <button type="button" class="btn btn-sm" id="btn-copy-logs">Копировать</button>
+                </div>
+              </div>
+              <pre id="log-output" class="console-well">Загрузка логов...</pre>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <!-- НАСТРОЙКИ (.env) -->
+      <section id="tab-settings" class="tab-panel">
+        <section class="plate plate-narrow">
+          <h2>Настройки окружения (.env)</h2>
+          <p class="muted desc">Секретные поля можно оставить пустыми, чтобы сохранить текущее значение. При смене токена или <code>ADMIN_ID</code> бот перезапустится автоматически.</p>
+          <form id="env-form" autocomplete="off">
+            <div class="form-row">
+              <label for="env-token" class="field-label">Токен бота (BOT_TOKEN)</label>
+              <input id="env-token" type="password" placeholder="Вставь новый токен от @BotFather">
+              <span class="field-hint" id="hint-token">Не задан</span>
+            </div>
+
+            <div class="form-row">
+              <label for="env-admin" class="field-label">Telegram ID администратора (ADMIN_ID)</label>
+              <input id="env-admin" type="number" inputmode="numeric" placeholder="Например 7877332060">
+              <span class="field-hint">Доступ к /admin, рассылке и управлению сервером из Telegram.</span>
+            </div>
+
+            <div class="form-row">
+              <label for="env-pin" class="field-label">PIN-код веб-панели (PANEL_PIN)</label>
+              <input id="env-pin" type="password" inputmode="numeric" placeholder="Новый PIN (пусто — не менять)">
+              <span class="field-hint" id="hint-pin">Не задан</span>
+            </div>
+
+            <div class="form-row">
+              <label for="env-port" class="field-label">Порт веб-панели (PANEL_PORT)</label>
+              <input id="env-port" type="number" inputmode="numeric" min="1" max="65535" placeholder="8080">
+              <span class="field-hint">После изменения порта нажми «Перезапустить панель» ниже.</span>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">Сохранить настройки</button>
+              <button type="button" class="btn" data-action="restart_panel">Перезапустить панель</button>
+            </div>
+          </form>
+        </section>
+      </section>
+
+      <!-- ВАЙТЛИСТ -->
+      <section id="tab-whitelist" class="tab-panel">
+        <section class="plate plate-narrow">
+          <div class="wl-head">
+            <div>
+              <h2>Вайтлист пользователей</h2>
+              <p class="muted desc">Когда включён, ботом могут пользоваться только админ и ID из списка ниже.</p>
+            </div>
+            <button type="button" class="btn" id="btn-wl-toggle">Загрузка</button>
+          </div>
+
+          <form id="wl-add-form" class="wl-form">
+            <input id="wl-uid" type="number" inputmode="numeric" placeholder="Telegram ID" required>
+            <input id="wl-note" type="text" maxlength="64" placeholder="Заметка (необязательно)">
+            <button type="submit" class="btn btn-primary">Добавить</button>
+          </form>
+
+          <div id="wl-list" class="wl-list">
+            <div class="empty-state">Список пуст.</div>
+          </div>
+        </section>
+      </section>
+
+      <!-- ТЕРМИНАЛ -->
+      <section id="tab-terminal" class="tab-panel">
+        <section class="plate">
+          <h2>Быстрый терминал (~/bot)</h2>
+          <p class="muted desc">Выполняет короткие shell-команды на телефоне с таймаутом 15 секунд.</p>
+          <div class="chip-row presets">
+            <button type="button" class="copy-chip" data-cmd="df -h">df -h</button>
+            <button type="button" class="copy-chip" data-cmd="free -m">free -m</button>
+            <button type="button" class="copy-chip" data-cmd="tmux ls">tmux ls</button>
+            <button type="button" class="copy-chip" data-cmd="git log -5 --oneline">git log -5 --oneline</button>
+            <button type="button" class="copy-chip" data-cmd="python -m yt_dlp --version">yt-dlp --version</button>
+            <button type="button" class="copy-chip" data-cmd="ps -ef | grep python">ps python</button>
+          </div>
+          <form id="exec-form" class="exec-form">
+            <input id="exec-input" class="mono" type="text" placeholder="Введи команду, например ls -la" required>
+            <button type="submit" class="btn btn-primary">Выполнить</button>
+          </form>
+          <pre id="exec-output" class="console-well exec-well">Готов к выполнению команд.</pre>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

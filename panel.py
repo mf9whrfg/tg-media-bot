@@ -1,0 +1,413 @@
+"""Zero-dependency HTTP Web Control Panel (PWA) for Redmi 9A Termux server."""
+
+import hmac
+import json
+import mimetypes
+import os
+import secrets
+import signal
+import sys
+import threading
+import time
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import server_utils
+
+UI_DIR = Path(__file__).resolve().parent / "panel_ui"
+
+STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/manifest.json": ("manifest.json", "application/manifest+json; charset=utf-8"),
+    "/sw.js": ("sw.js", "application/javascript; charset=utf-8"),
+    "/icon.svg": ("icon.svg", "image/svg+xml"),
+}
+
+SESSION_COOKIE = "panel_session"
+SESSION_TTL = 7 * 24 * 3600
+MAX_LOGIN_FAILURES = 5
+LOGIN_COOLDOWN_SEC = 30
+
+_SESSIONS = {}  # token -> created_at
+_SESSIONS_LOCK = threading.Lock()
+_LOGIN_ATTEMPTS = {}  # ip -> (fail_count, locked_until)
+_LOGIN_LOCK = threading.Lock()
+
+
+def _get_panel_pin() -> str:
+    env = server_utils.read_env_file()
+    if "PANEL_PIN" in env:
+        return env.get("PANEL_PIN", "").strip()
+    return os.environ.get("PANEL_PIN", "").strip()
+
+
+def _get_panel_port() -> int:
+    env = server_utils.read_env_file()
+    raw = os.environ.get("PANEL_PORT") or env.get("PANEL_PORT") or "8080"
+    try:
+        port = int(str(raw).strip())
+        if 1 <= port <= 65535:
+            return port
+    except ValueError:
+        pass
+    return 8080
+
+
+def _create_session() -> str:
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    with _SESSIONS_LOCK:
+        expired = [k for k, ts in _SESSIONS.items() if now - ts > SESSION_TTL]
+        for k in expired:
+            _SESSIONS.pop(k, None)
+        _SESSIONS[token] = now
+    return token
+
+
+def _is_valid_session(token: str) -> bool:
+    if not token:
+        return False
+    now = time.time()
+    with _SESSIONS_LOCK:
+        ts = _SESSIONS.get(token)
+        if ts is None:
+            return False
+        if now - ts > SESSION_TTL:
+            _SESSIONS.pop(token, None)
+            return False
+        return True
+
+
+def _revoke_session(token: str):
+    if not token:
+        return
+    with _SESSIONS_LOCK:
+        _SESSIONS.pop(token, None)
+
+
+def _clear_other_sessions(keep_token: str = None):
+    with _SESSIONS_LOCK:
+        if keep_token and keep_token in _SESSIONS:
+            ts = _SESSIONS[keep_token]
+            _SESSIONS.clear()
+            _SESSIONS[keep_token] = ts
+        else:
+            _SESSIONS.clear()
+
+
+def _check_rate_limit(ip: str):
+    now = time.time()
+    with _LOGIN_LOCK:
+        rec = _LOGIN_ATTEMPTS.get(ip)
+        if not rec:
+            return 0
+        fails, locked_until = rec
+        if locked_until > now:
+            return int(locked_until - now) + 1
+        if locked_until and locked_until <= now:
+            _LOGIN_ATTEMPTS.pop(ip, None)
+        return 0
+
+
+def _record_login_failure(ip: str) -> int:
+    now = time.time()
+    with _LOGIN_LOCK:
+        fails, _ = _LOGIN_ATTEMPTS.get(ip, (0, 0))
+        fails += 1
+        if fails >= MAX_LOGIN_FAILURES:
+            _LOGIN_ATTEMPTS[ip] = (0, now + LOGIN_COOLDOWN_SEC)
+            return LOGIN_COOLDOWN_SEC
+        _LOGIN_ATTEMPTS[ip] = (fails, 0)
+        return 0
+
+
+def _reset_login_failures(ip: str):
+    with _LOGIN_LOCK:
+        _LOGIN_ATTEMPTS.pop(ip, None)
+
+
+class PanelHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_port_ref = 8080
+
+    def log_message(self, fmt, *args):
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        sys.stdout.write(f"[{ts}] {self.address_string()} {fmt % args}\n")
+        sys.stdout.flush()
+
+    def _get_cookie_token(self) -> str:
+        raw = self.headers.get("Cookie", "")
+        if not raw:
+            return ""
+        jar = cookies.SimpleCookie()
+        try:
+            jar.load(raw)
+        except cookies.CookieError:
+            return ""
+        morsel = jar.get(SESSION_COOKIE)
+        return morsel.value if morsel else ""
+
+    def _is_authenticated(self) -> bool:
+        pin = _get_panel_pin()
+        if not pin:
+            return True
+        return _is_valid_session(self._get_cookie_token())
+
+    def _send_bytes(self, code: int, body: bytes, content_type: str, extra_headers=None):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, code: int, payload: dict, extra_headers=None):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(code, body, "application/json; charset=utf-8", extra_headers=extra_headers)
+
+    def _read_json(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return {}
+        if length <= 0 or length > 1024 * 1024:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) else {}
+        except ValueError:
+            return {}
+
+    def _require_auth(self) -> bool:
+        if self._is_authenticated():
+            return True
+        self._send_json(401, {"ok": False, "error": "Требуется вход по PIN-коду"})
+        return False
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        if path in STATIC_FILES:
+            fname, ctype = STATIC_FILES[path]
+            fpath = UI_DIR / fname
+            if not fpath.exists():
+                self._send_json(404, {"ok": False, "error": "Файл интерфейса не найден"})
+                return
+            try:
+                data = fpath.read_bytes()
+            except OSError:
+                self._send_json(500, {"ok": False, "error": "Ошибка чтения файла"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if path == "/api/auth/status":
+            pin = _get_panel_pin()
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "auth_required": bool(pin),
+                    "authenticated": self._is_authenticated(),
+                },
+            )
+            return
+
+        if path == "/api/status":
+            if not self._require_auth():
+                return
+            status = server_utils.get_full_status(self.server_port_ref)
+            self._send_json(200, status)
+            return
+
+        if path == "/api/logs":
+            if not self._require_auth():
+                return
+            qs = parse_qs(parsed.query)
+            source = qs.get("source", ["bot"])[0]
+            try:
+                lines = int(qs.get("lines", ["150"])[0])
+            except ValueError:
+                lines = 150
+            self._send_json(200, server_utils.get_logs(source=source, lines=lines))
+            return
+
+        if path == "/api/env":
+            if not self._require_auth():
+                return
+            self._send_json(200, {"ok": True, "env": server_utils.read_env_masked()})
+            return
+
+        if path == "/api/whitelist":
+            if not self._require_auth():
+                return
+            self._send_json(200, server_utils.manage_whitelist("list"))
+            return
+
+        # Unknown static asset fallback inside UI_DIR (guarded against traversal)
+        if not path.startswith("/api/"):
+            rel = path.lstrip("/")
+            if rel and ".." not in rel:
+                candidate = (UI_DIR / rel).resolve()
+                if UI_DIR.resolve() in candidate.parents and candidate.is_file():
+                    ctype = mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"
+                    self._send_bytes(200, candidate.read_bytes(), ctype)
+                    return
+
+        self._send_json(404, {"ok": False, "error": "Маршрут не найден"})
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        body = self._read_json()
+
+        if path == "/api/login":
+            pin = _get_panel_pin()
+            if not pin:
+                self._send_json(200, {"ok": True, "auth_required": False})
+                return
+            ip = self.client_address[0] if self.client_address else "unknown"
+            wait = _check_rate_limit(ip)
+            if wait > 0:
+                self._send_json(
+                    429,
+                    {"ok": False, "error": f"Слишком много попыток. Подожди {wait} сек."},
+                )
+                return
+            candidate = str(body.get("pin", "")).strip()
+            if hmac.compare_digest(candidate, pin):
+                _reset_login_failures(ip)
+                token = _create_session()
+                cookie_hdr = f"{SESSION_COOKIE}={token}; Path=/; Max-Age={SESSION_TTL}; HttpOnly; SameSite=Lax"
+                self._send_json(200, {"ok": True}, extra_headers={"Set-Cookie": cookie_hdr})
+                return
+            cooldown = _record_login_failure(ip)
+            if cooldown:
+                msg = f"Неверный PIN. Блокировка на {cooldown} сек."
+            else:
+                msg = "Неверный PIN-код"
+            self._send_json(401, {"ok": False, "error": msg})
+            return
+
+        if path == "/api/logout":
+            _revoke_session(self._get_cookie_token())
+            cookie_hdr = f"{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+            self._send_json(200, {"ok": True}, extra_headers={"Set-Cookie": cookie_hdr})
+            return
+
+        if path == "/api/action":
+            if not self._require_auth():
+                return
+            action = str(body.get("action", "")).strip()
+            if not action:
+                self._send_json(400, {"ok": False, "error": "Не указано действие"})
+                return
+            res = server_utils.run_server_action(action, detached=(action == "restart_panel"))
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/env":
+            if not self._require_auth():
+                return
+            res = server_utils.write_env_updates(body)
+            if not res.get("ok"):
+                self._send_json(400, res)
+                return
+            changed = res.get("changed_keys", [])
+            notes = ["Настройки сохранены"]
+            extra_headers = {}
+
+            if "PANEL_PIN" in changed:
+                new_pin = _get_panel_pin()
+                if new_pin:
+                    cur_tok = self._get_cookie_token()
+                    if not _is_valid_session(cur_tok):
+                        cur_tok = _create_session()
+                        extra_headers["Set-Cookie"] = (
+                            f"{SESSION_COOKIE}={cur_tok}; Path=/; Max-Age={SESSION_TTL}; HttpOnly; SameSite=Lax"
+                        )
+                    _clear_other_sessions(keep_token=cur_tok)
+                    notes.append("PIN обновлён (другие сессии сброшены)")
+                else:
+                    _clear_other_sessions()
+                    notes.append("вход без PIN")
+
+            if any(k in changed for k in ("BOT_TOKEN", "ADMIN_ID")):
+                if not server_utils.BOT_PAUSED_FILE.exists():
+                    bot_res = server_utils.run_server_action("restart_bot", detached=False)
+                    if bot_res.get("ok"):
+                        notes.append("бот перезапущен")
+                    else:
+                        notes.append("перезапусти бота вручную")
+
+            if "PANEL_PORT" in changed:
+                notes.append("для смены порта перезапусти панель")
+
+            res["message"] = "; ".join(notes)
+            self._send_json(200, res, extra_headers=extra_headers or None)
+            return
+
+        if path == "/api/whitelist":
+            if not self._require_auth():
+                return
+            action = str(body.get("action", "list")).strip()
+            user_id = body.get("user_id")
+            note = str(body.get("note", ""))
+            res = server_utils.manage_whitelist(action, user_id=user_id, note=note)
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/exec":
+            if not self._require_auth():
+                return
+            cmd = str(body.get("cmd", ""))
+            res = server_utils.run_shell_command(cmd)
+            self._send_json(200, res)
+            return
+
+        self._send_json(404, {"ok": False, "error": "Маршрут не найден"})
+
+
+def main():
+    port = _get_panel_port()
+    PanelHandler.server_port_ref = port
+    httpd = ThreadingHTTPServer(("0.0.0.0", port), PanelHandler)
+    httpd.daemon_threads = True
+
+    def _shutdown(signum, frame):
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, _shutdown)
+    except (AttributeError, ValueError):
+        pass
+
+    pin_state = "PIN enabled" if _get_panel_pin() else "no PIN"
+    print(f"panel listening on 0.0.0.0:{port} ({pin_state})", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()
