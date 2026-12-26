@@ -70,6 +70,13 @@ def _read_text(path: Path) -> str:
         return ""
 
 
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 def _mask_value(val: str) -> str:
     if not val:
         return ""
@@ -223,7 +230,7 @@ def get_battery_info() -> dict:
             pass
 
     base = Path("/sys/class/power_supply/battery")
-    if base.exists():
+    if _safe_exists(base):
         cap = _read_text(base / "capacity")
         status = _read_text(base / "status") or "UNKNOWN"
         temp_raw = _read_text(base / "temp")
@@ -254,7 +261,7 @@ def get_battery_info() -> dict:
 
 def get_memory_info() -> dict:
     meminfo = Path("/proc/meminfo")
-    if meminfo.exists():
+    if _safe_exists(meminfo):
         vals = {}
         try:
             for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -305,7 +312,7 @@ def get_uptime_and_load() -> dict:
     uptime_sec = None
     load_avg = None
     up_file = Path("/proc/uptime")
-    if up_file.exists():
+    if _safe_exists(up_file):
         raw = _read_text(up_file)
         if raw:
             try:
@@ -313,7 +320,7 @@ def get_uptime_and_load() -> dict:
             except (ValueError, IndexError):
                 pass
     load_file = Path("/proc/loadavg")
-    if load_file.exists():
+    if _safe_exists(load_file):
         raw = _read_text(load_file)
         if raw:
             parts = raw.split()
