@@ -1,4 +1,4 @@
-const CACHE_NAME = "redmi9a-panel-v2";
+const CACHE_NAME = "redmi9a-panel-v3";
 const SHELL_ASSETS = [
   "/",
   "/style.css",

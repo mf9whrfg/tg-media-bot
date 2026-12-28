@@ -1192,6 +1192,18 @@
       addRow("tmux", sp.tmux_session, true);
       if (sp.kind === "custom") {
         addRow("Команда", sp.command || "python -u main.py", true);
+        if (sp.has_app_repo || sp.git_url) {
+          const repoLabel = sp.git_slug || sp.git_url || "git";
+          const brPart = sp.git_branch ? ` (${sp.git_branch})` : "";
+          const auPart = sp.auto_update ? " • авто" : "";
+          addRow("GitHub", `${repoLabel}${brPart}${auPart}`, true);
+        }
+        if (sp.git_commit) {
+          const commitText = sp.git_commit_msg
+            ? `${sp.git_commit} — ${sp.git_commit_msg.slice(0, 32)}`
+            : sp.git_commit;
+          addRow("Коммит", commitText, false);
+        }
         addRow(".env", `${sp.env_count || 0} перем.`, false);
       } else {
         addRow("Токен", sp.token_configured ? (sp.token_preview || "задан") : "не задан", sp.token_configured);
@@ -1224,7 +1236,11 @@
       } else {
         actions.appendChild(makeBtn("Настроить", "", () => openSpaceEditor(sp)));
         if (sp.has_app_repo) {
+          actions.appendChild(makeBtn("Проверить", "", () => runSpaceAction(sp.id, "git_check")));
           actions.appendChild(makeBtn("git pull", "", () => runSpaceAction(sp.id, "git_pull")));
+        }
+        if (sp.has_requirements) {
+          actions.appendChild(makeBtn("pip", "", () => runSpaceAction(sp.id, "pip_install")));
         }
         actions.appendChild(makeBtn("Удалить", "btn-ghost", () => {
           if (!window.confirm(`Удалить пространство «${sp.name}» (${sp.id}) вместе с данными?`)) return;
@@ -1306,6 +1322,13 @@
     if (sp.kind === "custom") {
       cmdWrap.classList.remove("hidden");
       $("sp-edit-cmd").value = sp.command || "python -u main.py";
+      $("sp-edit-git-url").value = sp.git_slug || sp.git_url || "";
+      $("sp-edit-git-branch").value = sp.git_branch || "";
+      $("sp-edit-git-token").value = "";
+      $("sp-edit-git-token-hint").textContent = sp.git_token_configured
+        ? "(задан; оставь пустым, чтобы не менять)"
+        : "(не задан)";
+      $("sp-edit-git-autoupdate").checked = Boolean(sp.auto_update);
     } else {
       cmdWrap.classList.add("hidden");
     }
@@ -1384,11 +1407,14 @@
           bot_token: $("sp-token").value.trim(),
           command: $("sp-cmd").value.trim(),
           git_url: $("sp-git").value.trim(),
+          git_branch: $("sp-git-branch").value.trim(),
+          git_token: $("sp-git-token").value.trim(),
+          auto_update: $("sp-git-autoupdate").checked,
           extra_env: parseExtraEnvText($("sp-extra-env").value),
           auto_start: $("sp-autostart").checked
         };
         btn.disabled = true;
-        status.textContent = payload.git_url ? "Клонирование и создание..." : "Создание...";
+        status.textContent = payload.git_url ? "Клонирование и установка..." : "Создание...";
         try {
           const { ok, data } = await api("/api/spaces/create", {
             method: "POST",
@@ -1434,6 +1460,10 @@
         };
         if (!$("sp-edit-cmd-wrap").classList.contains("hidden")) {
           payload.command = $("sp-edit-cmd").value.trim();
+          payload.git_url = $("sp-edit-git-url").value.trim();
+          payload.git_branch = $("sp-edit-git-branch").value.trim();
+          payload.git_token = $("sp-edit-git-token").value.trim();
+          payload.auto_update = $("sp-edit-git-autoupdate").checked;
         }
         try {
           const { ok, data } = await api("/api/spaces/update", {

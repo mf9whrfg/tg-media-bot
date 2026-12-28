@@ -578,14 +578,33 @@
               <div id="sp-custom-fields" class="hidden form-stack">
                 <div class="grid-2 compact-grid">
                   <div>
-                    <label class="field-label" for="sp-cmd">Команда запуска</label>
-                    <input id="sp-cmd" class="mono" type="text" value="python -u main.py" placeholder="python -u main.py">
+                    <label class="field-label" for="sp-git">GitHub / Git URL</label>
+                    <input id="sp-git" class="mono" type="text" placeholder="owner/repo или https://github.com/user/repo.git">
                   </div>
                   <div>
-                    <label class="field-label" for="sp-git">Git URL (необязательно)</label>
-                    <input id="sp-git" class="mono" type="text" placeholder="https://github.com/user/repo.git">
+                    <label class="field-label" for="sp-git-branch">Ветка (необязательно)</label>
+                    <input id="sp-git-branch" class="mono" type="text" placeholder="main (по умолчанию — дефолтная)">
                   </div>
                 </div>
+                <div class="grid-2 compact-grid">
+                  <div>
+                    <label class="field-label" for="sp-cmd">Команда запуска <span class="muted small">(пусто = автоопределение)</span></label>
+                    <input id="sp-cmd" class="mono" type="text" placeholder="python -u main.py (или bot.py)">
+                  </div>
+                  <div>
+                    <label class="field-label" for="sp-git-token">GitHub токен <span class="muted small">(для приватных репо)</span></label>
+                    <div class="input-with-btn">
+                      <input id="sp-git-token" class="mono" type="password" placeholder="ghp_... (необязательно)">
+                      <button type="button" class="icon-btn eye-btn" data-toggle-pass="sp-git-token" aria-label="Показать GitHub токен">
+                        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <label class="check-row">
+                  <input type="checkbox" id="sp-git-autoupdate">
+                  <span>Автообновление из GitHub (если указан репозиторий)</span>
+                </label>
                 <div>
                   <label class="field-label" for="sp-extra-env">Дополнительные переменные .env (по одной KEY=VALUE)</label>
                   <textarea id="sp-extra-env" class="mono textarea-field" rows="3" placeholder="API_KEY=xxx&#10;DEBUG=0"></textarea>
@@ -623,9 +642,34 @@
                   <input id="sp-edit-admin" class="mono" type="text" inputmode="numeric" placeholder="Telegram ID">
                 </div>
               </div>
-              <div id="sp-edit-cmd-wrap" class="hidden">
-                <label class="field-label" for="sp-edit-cmd">Команда запуска</label>
-                <input id="sp-edit-cmd" class="mono" type="text" placeholder="python -u main.py">
+              <div id="sp-edit-cmd-wrap" class="hidden form-stack">
+                <div>
+                  <label class="field-label" for="sp-edit-cmd">Команда запуска</label>
+                  <input id="sp-edit-cmd" class="mono" type="text" placeholder="python -u main.py">
+                </div>
+                <div class="grid-2 compact-grid">
+                  <div>
+                    <label class="field-label" for="sp-edit-git-url">GitHub / Git URL <span class="muted small">(смена переклонирует app/)</span></label>
+                    <input id="sp-edit-git-url" class="mono" type="text" placeholder="owner/repo или https://github.com/user/repo.git">
+                  </div>
+                  <div>
+                    <label class="field-label" for="sp-edit-git-branch">Ветка</label>
+                    <input id="sp-edit-git-branch" class="mono" type="text" placeholder="main">
+                  </div>
+                </div>
+                <div>
+                  <label class="field-label" for="sp-edit-git-token">Новый GitHub токен <span class="muted small" id="sp-edit-git-token-hint">(оставь пустым, чтобы не менять)</span></label>
+                  <div class="input-with-btn">
+                    <input id="sp-edit-git-token" class="mono" type="password" placeholder="ghp_...">
+                    <button type="button" class="icon-btn eye-btn" data-toggle-pass="sp-edit-git-token" aria-label="Показать GitHub токен">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                  </div>
+                </div>
+                <label class="check-row">
+                  <input type="checkbox" id="sp-edit-git-autoupdate">
+                  <span>Автообновление из GitHub</span>
+                </label>
               </div>
               <div>
                 <label class="field-label" for="sp-edit-token">Новый BOT_TOKEN <span class="muted small" id="sp-edit-token-hint">(оставь пустым, чтобы не менять)</span></label>

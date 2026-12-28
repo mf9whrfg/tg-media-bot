@@ -1,5 +1,6 @@
 """Zero-dependency telemetry and control layer for Termux (Redmi 9A) server."""
 
+import base64
 import getpass
 import hashlib
 import json
@@ -1478,6 +1479,181 @@ def _dir_size_bytes(path: Path) -> int:
     return total
 
 
+GIT_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/\-]{1,64}$")
+GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def _normalize_git_url(raw: str) -> str:
+    url = (raw or "").strip()
+    if not url:
+        return ""
+    if any(ch in url for ch in ("\n", "\r", "\t", " ")) or url.startswith("-"):
+        return ""
+    if GITHUB_SLUG_RE.match(url):
+        return f"https://github.com/{url}.git"
+    if re.match(r"^(https?://|git@|ssh://)", url):
+        return url
+    return ""
+
+
+def _validate_git_branch(raw: str) -> str:
+    br = (raw or "").strip()
+    if not br:
+        return ""
+    if br.startswith("-") or ".." in br or not GIT_BRANCH_RE.match(br):
+        return ""
+    return br
+
+
+def _git_repo_slug(url: str) -> str:
+    if not url:
+        return ""
+    m = re.search(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", url.strip())
+    if m:
+        return m.group(1)
+    return ""
+
+
+def _run_git_cmd(args, timeout: int = 60, cwd=None, git_token: str = ""):
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    cmd = ["git"]
+    tok = (git_token or "").strip()
+    if tok:
+        b64 = base64.b64encode(f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
+        cmd.extend([
+            "-c",
+            f"http.https://github.com/.extraheader=AUTHORIZATION: basic {b64}",
+        ])
+    cmd.extend(args)
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        out = res.stdout.strip()
+        err = res.stderr.strip()
+        if tok:
+            out = out.replace(tok, "***")
+            err = err.replace(tok, "***")
+        return res.returncode, out, err
+    except subprocess.TimeoutExpired:
+        return None, "", "Таймаут выполнения git"
+    except (FileNotFoundError, OSError) as e:
+        return None, "", f"git недоступен: {e}"
+
+
+def _detect_space_entrypoint(app_dir: Path) -> str:
+    if not app_dir.is_dir():
+        return "python -u main.py"
+    for candidate in ("bot.py", "main.py", "app.py", "run.py", "server.py"):
+        if (app_dir / candidate).is_file():
+            return f"python -u {candidate}"
+    if (app_dir / "start.sh").is_file():
+        return "sh start.sh"
+    if (app_dir / "index.js").is_file():
+        return "node index.js"
+    return "python -u main.py"
+
+
+def _get_space_git_info(app_dir: Path, meta: dict) -> dict:
+    info = {
+        "has_repo": False,
+        "branch": (meta.get("git_branch") or "").strip(),
+        "commit": "",
+        "commit_msg": "",
+        "commit_time": 0,
+        "remote_url": (meta.get("git_url") or "").strip(),
+        "slug": _git_repo_slug(meta.get("git_url") or ""),
+        "has_requirements": (app_dir / "requirements.txt").is_file(),
+    }
+    if not (app_dir / ".git").is_dir():
+        return info
+    info["has_repo"] = True
+    rc, br, _ = _run_git_cmd(["rev-parse", "--abbrev-ref", "HEAD"], timeout=3, cwd=app_dir)
+    if rc == 0 and br and br != "HEAD":
+        info["branch"] = br
+    rc, log_out, _ = _run_git_cmd(
+        ["log", "-1", "--format=%h%x1f%ct%x1f%s"],
+        timeout=3,
+        cwd=app_dir,
+    )
+    if rc == 0 and log_out:
+        parts = log_out.split("\x1f", 2)
+        if len(parts) == 3:
+            info["commit"] = parts[0].strip()
+            try:
+                info["commit_time"] = int(parts[1].strip())
+            except ValueError:
+                info["commit_time"] = 0
+            info["commit_msg"] = parts[2].strip()[:80]
+    if not info["remote_url"]:
+        rc, rem, _ = _run_git_cmd(["config", "--get", "remote.origin.url"], timeout=3, cwd=app_dir)
+        if rc == 0 and rem:
+            info["remote_url"] = rem.strip()
+            info["slug"] = _git_repo_slug(info["remote_url"])
+    return info
+
+
+def _install_space_requirements(app_dir: Path) -> tuple:
+    req_file = app_dir / "requirements.txt"
+    if not req_file.is_file():
+        return True, ""
+    rc, out, err = _run_cmd(
+        [sys.executable, "-m", "pip", "install", "-q", "-r", str(req_file)],
+        timeout=180,
+        cwd=app_dir,
+    )
+    if rc == 0:
+        return True, "зависимости установлены"
+    return False, (err or out or "ошибка pip install")[:180]
+
+
+def _clone_space_repo(sdir: Path, git_url: str, git_branch: str = "", git_token: str = "") -> tuple:
+    """Clone git_url safely into spaces/<id>/app via staging dir. Returns (ok, err_or_note)."""
+    tmp_dir = sdir / ".app_tmp"
+    app_dir = sdir / "app"
+    old_dir = sdir / ".app_old"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    if old_dir.exists():
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+    args = ["clone", "--depth", "1"]
+    if git_branch:
+        args.extend(["--branch", git_branch, "--single-branch"])
+    args.extend([git_url, str(tmp_dir)])
+
+    rc, out, err = _run_git_cmd(args, timeout=120, cwd=sdir, git_token=git_token)
+    if rc != 0:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return False, f"Ошибка git clone: {(err or out or 'не удалось клонировать')[:200]}"
+
+    if app_dir.exists():
+        app_dir.rename(old_dir)
+    try:
+        tmp_dir.rename(app_dir)
+    except OSError as e:
+        if old_dir.exists() and not app_dir.exists():
+            old_dir.rename(app_dir)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return False, f"Не удалось сохранить папку app/: {e}"
+    if old_dir.exists():
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+    note = ""
+    if (app_dir / "requirements.txt").is_file():
+        pip_ok, pip_msg = _install_space_requirements(app_dir)
+        note = pip_msg if pip_ok else f"внимание: {pip_msg}"
+    return True, note
+
+
 def _write_space_run_script(meta: dict) -> Path:
     sid = meta["id"]
     sdir = _space_dir(sid)
@@ -1577,6 +1753,7 @@ def _build_space_summary(meta: dict, sessions: set) -> dict:
         paused = BOT_PAUSED_FILE.exists()
         db_path = DB_PATH
         kind = "media-bot"
+        app_dir = REPO_DIR
     else:
         sdir = _space_dir(sid)
         tmux_name = _space_tmux_name(sid)
@@ -1584,8 +1761,11 @@ def _build_space_summary(meta: dict, sessions: set) -> dict:
         paused = (sdir / ".paused").exists()
         db_path = sdir / "cache.db"
         kind = meta.get("kind", "media-bot")
+        app_dir = sdir / "app"
 
     token = env.get("BOT_TOKEN", "")
+    gh_token = env.get("GITHUB_TOKEN", "")
+    git_info = _get_space_git_info(app_dir, meta)
     return {
         "id": sid,
         "name": meta.get("name", sid),
@@ -1595,8 +1775,16 @@ def _build_space_summary(meta: dict, sessions: set) -> dict:
         "running": tmux_name in sessions,
         "paused": paused,
         "command": meta.get("command", ""),
-        "git_url": meta.get("git_url", ""),
-        "has_app_repo": (sdir / "app" / ".git").is_dir() if not is_default else (REPO_DIR / ".git").is_dir(),
+        "git_url": git_info["remote_url"] or meta.get("git_url", ""),
+        "git_slug": git_info["slug"],
+        "git_branch": git_info["branch"],
+        "git_commit": git_info["commit"],
+        "git_commit_msg": git_info["commit_msg"],
+        "git_commit_time": git_info["commit_time"],
+        "git_token_configured": bool(gh_token.strip()),
+        "has_app_repo": git_info["has_repo"],
+        "has_requirements": git_info["has_requirements"],
+        "auto_update": bool(meta.get("auto_update", False)),
         "token_configured": bool(token.strip()),
         "token_preview": _mask_value(token),
         "admin_id": env.get("ADMIN_ID", ""),
@@ -1643,6 +1831,9 @@ def create_space(
     kind: str = "media-bot",
     command: str = "",
     git_url: str = "",
+    git_branch: str = "",
+    git_token: str = "",
+    auto_update: bool = False,
     bot_token: str = "",
     admin_id: str = "",
     extra_env: dict = None,
@@ -1665,13 +1856,18 @@ def create_space(
 
     sp_kind = "custom" if kind == "custom" else "media-bot"
     clean_cmd = (command or "").strip()
-    clean_git = (git_url or "").strip()
+    raw_git = (git_url or "").strip()
+    clean_git = _normalize_git_url(raw_git) if raw_git else ""
+    clean_branch = _validate_git_branch(git_branch)
+    clean_gh_token = (git_token or "").strip()
 
-    if sp_kind == "custom" and not clean_cmd:
-        clean_cmd = "python -u main.py"
-
-    if clean_git and not re.match(r"^(https?://|git@|ssh://)", clean_git):
-        return {"ok": False, "error": "Некорректный Git URL (нужен https://, ssh:// или git@)"}
+    if raw_git and not clean_git:
+        return {
+            "ok": False,
+            "error": "Некорректный Git URL (поддерживается owner/repo, https://, ssh:// или git@)",
+        }
+    if (git_branch or "").strip() and not clean_branch:
+        return {"ok": False, "error": "Некорректное имя ветки"}
 
     if admin_id and str(admin_id).strip():
         try:
@@ -1682,23 +1878,22 @@ def create_space(
     SPACES_DIR.mkdir(parents=True, exist_ok=True)
     sdir.mkdir(parents=True, exist_ok=True)
 
-    # Optional git clone into spaces/<id>/app
+    clone_note = ""
     if sp_kind == "custom" and clean_git:
-        rc, _, err = _run_cmd(
-            ["git", "clone", "--depth", "1", clean_git, str(sdir / "app")],
-            timeout=90,
-            cwd=sdir,
+        ok_clone, clone_note = _clone_space_repo(
+            sdir,
+            clean_git,
+            git_branch=clean_branch,
+            git_token=clean_gh_token,
         )
-        if rc != 0:
+        if not ok_clone:
             shutil.rmtree(sdir, ignore_errors=True)
-            return {"ok": False, "error": f"Ошибка git clone: {(err or 'не удалось клонировать')[:200]}"}
-        req_file = sdir / "app" / "requirements.txt"
-        if req_file.is_file():
-            _run_cmd(
-                [sys.executable, "-m", "pip", "install", "-q", "-r", str(req_file)],
-                timeout=180,
-                cwd=sdir / "app",
-            )
+            return {"ok": False, "error": clone_note}
+        if not clean_cmd:
+            clean_cmd = _detect_space_entrypoint(sdir / "app")
+
+    if sp_kind == "custom" and not clean_cmd:
+        clean_cmd = "python -u main.py"
 
     meta = {
         "id": sid,
@@ -1706,6 +1901,8 @@ def create_space(
         "kind": sp_kind,
         "command": clean_cmd if sp_kind == "custom" else "python -u bot.py",
         "git_url": clean_git if sp_kind == "custom" else "",
+        "git_branch": clean_branch if sp_kind == "custom" else "",
+        "auto_update": bool(auto_update) if (sp_kind == "custom" and clean_git) else False,
         "created_at": int(time.time()),
     }
     _save_space_meta(meta)
@@ -1715,6 +1912,8 @@ def create_space(
         env_data["BOT_TOKEN"] = str(bot_token).strip()
     if admin_id and str(admin_id).strip():
         env_data["ADMIN_ID"] = str(admin_id).strip()
+    if clean_gh_token and sp_kind == "custom":
+        env_data["GITHUB_TOKEN"] = clean_gh_token
     if isinstance(extra_env, dict):
         for k, v in extra_env.items():
             if str(k).strip() and v is not None:
@@ -1728,6 +1927,8 @@ def create_space(
     _write_space_run_script(meta)
 
     msg = f"Пространство «{clean_name}» ({sid}) создано"
+    if clone_note:
+        msg += f" ({clone_note})"
     if auto_start:
         st_res = space_action(sid, "start")
         if st_res.get("ok"):
@@ -1747,6 +1948,10 @@ def update_space(
     space_id: str,
     name: str = None,
     command: str = None,
+    git_url: str = None,
+    git_branch: str = None,
+    git_token: str = None,
+    auto_update=None,
     bot_token: str = None,
     admin_id: str = None,
     extra_env: dict = None,
@@ -1773,11 +1978,15 @@ def update_space(
         except ValueError:
             return {"ok": False, "error": "ADMIN_ID должен быть числом"}
 
+    sdir = _space_dir(sid)
+    current_env = _read_env_at(sdir / ".env")
     env_updates = {}
     if bot_token is not None and str(bot_token).strip():
         env_updates["BOT_TOKEN"] = str(bot_token).strip()
     if admin_id is not None and str(admin_id).strip():
         env_updates["ADMIN_ID"] = str(admin_id).strip()
+    if git_token is not None and str(git_token).strip() and meta.get("kind") == "custom":
+        env_updates["GITHUB_TOKEN"] = str(git_token).strip()
     if isinstance(extra_env, dict):
         for k, v in extra_env.items():
             key = str(k).strip()
@@ -1788,7 +1997,54 @@ def update_space(
                 continue
             env_updates[key] = val
 
-    sdir = _space_dir(sid)
+    git_recloned = False
+    clone_note = ""
+    if meta.get("kind") == "custom":
+        new_git_url = meta.get("git_url", "")
+        new_branch = meta.get("git_branch", "")
+        url_provided = git_url is not None and str(git_url).strip() != ""
+        br_provided = git_branch is not None
+        if url_provided:
+            norm = _normalize_git_url(str(git_url))
+            if not norm:
+                return {
+                    "ok": False,
+                    "error": "Некорректный Git URL (поддерживается owner/repo, https://, ssh:// или git@)",
+                }
+            new_git_url = norm
+        if br_provided:
+            br_raw = str(git_branch).strip()
+            br_val = _validate_git_branch(br_raw)
+            if br_raw and not br_val:
+                return {"ok": False, "error": "Некорректное имя ветки"}
+            new_branch = br_val
+
+        need_clone = bool(new_git_url) and (
+            new_git_url != meta.get("git_url", "")
+            or (br_provided and new_branch != meta.get("git_branch", ""))
+            or (url_provided and not (sdir / "app" / ".git").is_dir())
+        )
+        if need_clone:
+            eff_gh_token = env_updates.get("GITHUB_TOKEN") or current_env.get("GITHUB_TOKEN", "")
+            ok_clone, clone_note = _clone_space_repo(
+                sdir,
+                new_git_url,
+                git_branch=new_branch,
+                git_token=eff_gh_token,
+            )
+            if not ok_clone:
+                return {"ok": False, "error": clone_note}
+            meta["git_url"] = new_git_url
+            meta["git_branch"] = new_branch
+            if command is None or not str(command).strip():
+                meta["command"] = _detect_space_entrypoint(sdir / "app")
+            git_recloned = True
+        elif br_provided:
+            meta["git_branch"] = new_branch
+
+        if auto_update is not None:
+            meta["auto_update"] = bool(auto_update) and bool(meta.get("git_url") or (sdir / "app" / ".git").is_dir())
+
     if env_updates or delete_env_keys:
         ok, err, changed = _write_env_at(sdir / ".env", env_updates, delete_keys=delete_env_keys)
         if not ok:
@@ -1801,7 +2057,9 @@ def update_space(
 
     tmux_name = _space_tmux_name(sid)
     msg = "Настройки пространства сохранены"
-    if restart_if_running and _tmux_has(tmux_name) and (changed or command is not None):
+    if git_recloned:
+        msg += f", репозиторий подключён ({clone_note})" if clone_note else ", репозиторий подключён"
+    if restart_if_running and _tmux_has(tmux_name) and (changed or command is not None or git_recloned):
         r = space_action(sid, "restart")
         if r.get("ok"):
             msg += ", бот перезапущен"
@@ -1812,6 +2070,81 @@ def update_space(
         "space": _build_space_summary(meta, _tmux_sessions()),
         "spaces": list_spaces(force=True),
     }
+
+
+def _pull_space_repo(sid: str, meta: dict, restart_if_running: bool = True) -> dict:
+    sdir = _space_dir(sid)
+    app_dir = sdir / "app"
+    tmux_name = _space_tmux_name(sid)
+    if not (app_dir / ".git").is_dir():
+        return {"ok": False, "error": "У этого пространства нет git-репозитория в папке app/"}
+
+    env = _read_env_at(sdir / ".env")
+    gh_token = env.get("GITHUB_TOKEN", "")
+    rc_br, cur_br, _ = _run_git_cmd(["rev-parse", "--abbrev-ref", "HEAD"], timeout=5, cwd=app_dir)
+    branch = (meta.get("git_branch") or "").strip() or (cur_br if rc_br == 0 and cur_br != "HEAD" else "")
+
+    fetch_args = ["fetch", "--quiet", "origin"]
+    if branch:
+        fetch_args.append(branch)
+    rc, out, err = _run_git_cmd(fetch_args, timeout=60, cwd=app_dir, git_token=gh_token)
+    if rc != 0:
+        return {"ok": False, "error": f"Ошибка git fetch: {(err or out or 'не удалось получить обновления')[:200]}"}
+
+    rc_h, old_head, _ = _run_git_cmd(["rev-parse", "HEAD"], timeout=5, cwd=app_dir)
+    target_ref = "FETCH_HEAD"
+    rc_r, new_head, _ = _run_git_cmd(["rev-parse", target_ref], timeout=5, cwd=app_dir)
+    if rc_h == 0 and rc_r == 0 and old_head == new_head:
+        return {
+            "ok": True,
+            "updated": False,
+            "message": f"Уже актуальная версия ({old_head[:7]})",
+            "spaces": list_spaces(force=True),
+        }
+
+    req_changed = False
+    if rc_h == 0 and rc_r == 0:
+        rc_d, diff_out, _ = _run_git_cmd(
+            ["diff", "--name-only", old_head, new_head],
+            timeout=5,
+            cwd=app_dir,
+        )
+        if rc_d == 0 and "requirements.txt" in diff_out.splitlines():
+            req_changed = True
+
+    rc, out, err = _run_git_cmd(["merge", "--ff-only", target_ref], timeout=30, cwd=app_dir)
+    if rc != 0:
+        return {"ok": False, "error": f"Ошибка git pull: {(err or out)[:200]}"}
+
+    parts = [f"Код обновлён: {old_head[:7]} → {new_head[:7]}" if (old_head and new_head) else "Код обновлён"]
+    if req_changed:
+        pip_ok, pip_msg = _install_space_requirements(app_dir)
+        parts.append(pip_msg if pip_ok else f"ошибка pip: {pip_msg}")
+    if restart_if_running and _tmux_has(tmux_name):
+        space_action(sid, "restart")
+        parts.append("бот перезапущен")
+    return {"ok": True, "updated": True, "message": ", ".join(parts), "spaces": list_spaces(force=True)}
+
+
+def auto_update_spaces() -> list:
+    """Pull updates for custom spaces with auto_update enabled. Safe to run periodically."""
+    results = []
+    if not SPACES_DIR.is_dir():
+        return results
+    for entry in sorted(SPACES_DIR.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir():
+            continue
+        sid = _validate_space_id(entry.name)
+        if not sid:
+            continue
+        meta = _load_space_meta(sid)
+        if not meta or meta.get("kind") != "custom" or not meta.get("auto_update"):
+            continue
+        if not ((entry / "app" / ".git").is_dir()):
+            continue
+        res = _pull_space_repo(sid, meta, restart_if_running=True)
+        results.append({"id": sid, "ok": res.get("ok"), "updated": res.get("updated", False), "message": res.get("message") or res.get("error", "")})
+    return results
 
 
 def space_action(space_id: str, action: str) -> dict:
@@ -1887,17 +2220,48 @@ def space_action(space_id: str, action: str) -> dict:
         return {"ok": False, "error": err or f"Не удалось перезапустить {tmux_name}"}
 
     if act == "git_pull":
+        return _pull_space_repo(sid, meta, restart_if_running=True)
+
+    if act == "git_check":
         app_dir = sdir / "app"
         if not (app_dir / ".git").is_dir():
             return {"ok": False, "error": "У этого пространства нет git-репозитория в папке app/"}
-        rc, out, err = _run_cmd(["git", "pull", "--ff-only"], timeout=60, cwd=app_dir)
+        env = _read_env_at(sdir / ".env")
+        gh_token = env.get("GITHUB_TOKEN", "")
+        rc_br, cur_br, _ = _run_git_cmd(["rev-parse", "--abbrev-ref", "HEAD"], timeout=5, cwd=app_dir)
+        branch = (meta.get("git_branch") or "").strip() or (cur_br if rc_br == 0 and cur_br != "HEAD" else "")
+        fetch_args = ["fetch", "--quiet", "origin"]
+        if branch:
+            fetch_args.append(branch)
+        rc, out, err = _run_git_cmd(fetch_args, timeout=45, cwd=app_dir, git_token=gh_token)
         if rc != 0:
-            return {"ok": False, "error": f"Ошибка git pull: {(err or out)[:200]}"}
-        msg = f"Код обновлён: {(out or 'OK').splitlines()[0][:100]}"
-        if _tmux_has(tmux_name):
-            space_action(sid, "restart")
-            msg += ", бот перезапущен"
-        return {"ok": True, "message": msg, "spaces": list_spaces(force=True)}
+            return {"ok": False, "error": f"Ошибка проверки: {(err or out)[:200]}"}
+        rc_h, cur_h, _ = _run_git_cmd(["rev-parse", "--short", "HEAD"], timeout=5, cwd=app_dir)
+        rc_f, rem_h, _ = _run_git_cmd(["rev-parse", "--short", "FETCH_HEAD"], timeout=5, cwd=app_dir)
+        if rc_h == 0 and rc_f == 0 and cur_h == rem_h:
+            return {
+                "ok": True,
+                "has_update": False,
+                "message": f"Обновлений нет (коммит {cur_h})",
+                "spaces": list_spaces(force=True),
+            }
+        rc_l, rem_msg, _ = _run_git_cmd(["log", "-1", "--format=%s", "FETCH_HEAD"], timeout=5, cwd=app_dir)
+        summary = f" ({rem_msg[:60]})" if (rc_l == 0 and rem_msg) else ""
+        return {
+            "ok": True,
+            "has_update": True,
+            "message": f"Доступно обновление: {cur_h} → {rem_h}{summary}",
+            "spaces": list_spaces(force=True),
+        }
+
+    if act == "pip_install":
+        app_dir = sdir / "app"
+        if not (app_dir / "requirements.txt").is_file():
+            return {"ok": False, "error": "Файл requirements.txt не найден в папке app/"}
+        pip_ok, pip_msg = _install_space_requirements(app_dir)
+        if pip_ok:
+            return {"ok": True, "message": f"Готово: {pip_msg}", "spaces": list_spaces(force=True)}
+        return {"ok": False, "error": f"Ошибка pip install: {pip_msg}"}
 
     if act == "delete":
         _run_cmd(["sh", "-c", _kill_tmux_session_script(tmux_name)], timeout=6)
