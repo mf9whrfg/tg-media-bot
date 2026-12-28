@@ -1,5 +1,7 @@
 """Zero-dependency HTTP Web Control Panel (PWA) for Redmi 9A Termux server."""
 
+import gzip
+import hashlib
 import hmac
 import json
 import mimetypes
@@ -32,11 +34,31 @@ SESSION_COOKIE = "panel_session"
 SESSION_TTL = 7 * 24 * 3600
 MAX_LOGIN_FAILURES = 5
 LOGIN_COOLDOWN_SEC = 30
+GZIP_MIN_BYTES = 256
+HISTORY_COLLECT_INTERVAL = 60
 
 _SESSIONS = {}  # token -> created_at
 _SESSIONS_LOCK = threading.Lock()
 _LOGIN_ATTEMPTS = {}  # ip -> (fail_count, locked_until)
 _LOGIN_LOCK = threading.Lock()
+_STATIC_CACHE = {}  # resolved path -> (mtime_ns, raw, gz, etag)
+_STATIC_LOCK = threading.Lock()
+
+
+def _load_static_cached(fpath: Path):
+    """Return (raw_bytes, gz_bytes_or_none, etag_str) cached in memory by mtime_ns."""
+    st = fpath.stat()
+    key = str(fpath)
+    with _STATIC_LOCK:
+        entry = _STATIC_CACHE.get(key)
+        if entry and entry[0] == st.st_mtime_ns:
+            return entry[1], entry[2], entry[3]
+    raw = fpath.read_bytes()
+    gz = gzip.compress(raw, compresslevel=6) if len(raw) >= GZIP_MIN_BYTES else None
+    etag = '"' + hashlib.blake2b(raw, digest_size=6).hexdigest() + '"'
+    with _STATIC_LOCK:
+        _STATIC_CACHE[key] = (st.st_mtime_ns, raw, gz, etag)
+    return raw, gz, etag
 
 
 def _get_panel_pin() -> str:
@@ -158,21 +180,62 @@ class PanelHandler(BaseHTTPRequestHandler):
             return True
         return _is_valid_session(self._get_cookie_token())
 
-    def _send_bytes(self, code: int, body: bytes, content_type: str, extra_headers=None):
+    def _accepts_gzip(self) -> bool:
+        return "gzip" in self.headers.get("Accept-Encoding", "").lower()
+
+    def _send_bytes(self, code: int, body: bytes, content_type: str, extra_headers=None, gz_body=None, cache_control="no-store"):
+        use_gz = False
+        out = body
+        if self._accepts_gzip():
+            if gz_body is not None:
+                out = gz_body
+                use_gz = True
+            elif len(body) >= GZIP_MIN_BYTES:
+                compressed = gzip.compress(body, compresslevel=5)
+                if len(compressed) < len(body):
+                    out = compressed
+                    use_gz = True
         self.send_response(code)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(out)))
+        self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(out)
 
     def _send_json(self, code: int, payload: dict, extra_headers=None):
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self._send_bytes(code, body, "application/json; charset=utf-8", extra_headers=extra_headers)
+
+    def _serve_static(self, fpath: Path, ctype: str):
+        if not fpath.exists():
+            self._send_json(404, {"ok": False, "error": "Файл интерфейса не найден"})
+            return
+        try:
+            raw, gz, etag = _load_static_cached(fpath)
+        except OSError:
+            self._send_json(500, {"ok": False, "error": "Ошибка чтения файла"})
+            return
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            return
+        self._send_bytes(
+            200,
+            raw,
+            ctype,
+            extra_headers={"ETag": etag},
+            gz_body=gz,
+            cache_control="no-cache",
+        )
 
     def _read_json(self) -> dict:
         try:
@@ -200,22 +263,7 @@ class PanelHandler(BaseHTTPRequestHandler):
 
         if path in STATIC_FILES:
             fname, ctype = STATIC_FILES[path]
-            fpath = UI_DIR / fname
-            if not fpath.exists():
-                self._send_json(404, {"ok": False, "error": "Файл интерфейса не найден"})
-                return
-            try:
-                data = fpath.read_bytes()
-            except OSError:
-                self._send_json(500, {"ok": False, "error": "Ошибка чтения файла"})
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(data)
+            self._serve_static(UI_DIR / fname, ctype)
             return
 
         if path == "/api/auth/status":
@@ -233,8 +281,21 @@ class PanelHandler(BaseHTTPRequestHandler):
         if path == "/api/status":
             if not self._require_auth():
                 return
-            status = server_utils.get_full_status(self.server_port_ref)
+            qs = parse_qs(parsed.query)
+            include_history = qs.get("history", ["1"])[0] != "0"
+            force = qs.get("force", ["0"])[0] == "1"
+            status = server_utils.get_full_status(
+                self.server_port_ref,
+                include_history=include_history,
+                force=force,
+            )
             self._send_json(200, status)
+            return
+
+        if path == "/api/history":
+            if not self._require_auth():
+                return
+            self._send_json(200, {"ok": True, "history": server_utils.get_history()})
             return
 
         if path == "/api/logs":
@@ -242,11 +303,27 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return
             qs = parse_qs(parsed.query)
             source = qs.get("source", ["bot"])[0]
+            if qs.get("download", ["0"])[0] == "1":
+                safe_src = source if source in ("bot", "deploy", "panel") else "bot"
+                lpath = server_utils.get_log_file_path(safe_src)
+                if lpath.exists() and lpath.is_file():
+                    data = lpath.read_bytes()
+                else:
+                    res = server_utils.get_logs(source=safe_src, lines=1000)
+                    data = (res.get("text") or "").encode("utf-8", errors="replace")
+                self._send_bytes(
+                    200,
+                    data,
+                    "text/plain; charset=utf-8",
+                    extra_headers={"Content-Disposition": f'attachment; filename="{safe_src}.log"'},
+                )
+                return
+            since_sig = qs.get("since", [""])[0]
             try:
-                lines = int(qs.get("lines", ["150"])[0])
+                lines = int(qs.get("lines", ["200"])[0])
             except ValueError:
-                lines = 150
-            self._send_json(200, server_utils.get_logs(source=source, lines=lines))
+                lines = 200
+            self._send_json(200, server_utils.get_logs(source=source, lines=lines, since_sig=since_sig))
             return
 
         if path == "/api/env":
@@ -268,7 +345,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                 candidate = (UI_DIR / rel).resolve()
                 if UI_DIR.resolve() in candidate.parents and candidate.is_file():
                     ctype = mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"
-                    self._send_bytes(200, candidate.read_bytes(), ctype)
+                    self._serve_static(candidate, ctype)
                     return
 
         self._send_json(404, {"ok": False, "error": "Маршрут не найден"})
@@ -385,9 +462,23 @@ class PanelHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "Маршрут не найден"})
 
 
+def _start_history_collector():
+    def _loop():
+        while True:
+            try:
+                server_utils.record_history_sample(force=False)
+            except Exception:
+                pass
+            time.sleep(HISTORY_COLLECT_INTERVAL)
+
+    t = threading.Thread(target=_loop, name="history-sampler", daemon=True)
+    t.start()
+
+
 def main():
     port = _get_panel_port()
     PanelHandler.server_port_ref = port
+    _start_history_collector()
     httpd = ThreadingHTTPServer(("0.0.0.0", port), PanelHandler)
     httpd.daemon_threads = True
 

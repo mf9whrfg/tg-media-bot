@@ -1,15 +1,42 @@
 (function () {
   "use strict";
 
+  const THEMES = ["dark", "oled", "light"];
+  const THEME_LABELS = { dark: "Тёмная", oled: "OLED", light: "Светлая" };
+  const THEME_META_COLORS = { dark: "#0D1117", oled: "#000000", light: "#EEF2F6" };
+  const TAB_TITLES = {
+    overview: "Обзор",
+    logs: "Логи",
+    whitelist: "Вайтлист",
+    settings: "Настройки",
+    terminal: "Терминал"
+  };
+
+  const RE_ERR = /\b(error|exception|traceback|critical|fatal|failed|fail)\b|ошибк|исключени/i;
+  const RE_WARN = /\b(warn|warning|retry|timeout|flood|429)\b|предупрежд|таймаут/i;
+  const RE_OK = /\b(started|ready|listening|success|updated|ok)\b|запущен|обновлен|готов/i;
+
   const state = {
     authRequired: false,
     authenticated: false,
+    activeTab: "overview",
     logSource: "bot",
+    logLevel: "all",
+    logSearch: "",
+    logLines: 300,
+    logSig: "",
+    lastLogs: "",
+    lastLogBytes: 0,
+    svcFilter: "all",
+    lastSvc: null,
+    lastSshCmd: "",
     statusTimer: null,
     logTimer: null,
-    activeTab: "overview",
-    lastSshCmd: "",
-    lastLogs: ""
+    statusCtrl: null,
+    logCtrl: null,
+    paletteIdx: 0,
+    paletteItems: [],
+    theme: "dark"
   };
 
   const $ = (id) => document.getElementById(id);
@@ -20,7 +47,24 @@
     el.classList.toggle("error", Boolean(isError));
     el.classList.add("show");
     clearTimeout(showToast._timer);
-    showToast._timer = setTimeout(() => el.classList.remove("show"), 3200);
+    showToast._timer = setTimeout(() => el.classList.remove("show"), 3000);
+  }
+
+  function applyTheme(theme) {
+    const t = THEMES.includes(theme) ? theme : "dark";
+    state.theme = t;
+    document.documentElement.setAttribute("data-theme", t);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", THEME_META_COLORS[t]);
+    const label = $("theme-label");
+    if (label) label.textContent = THEME_LABELS[t];
+    try { localStorage.setItem("panel_theme", t); } catch (_) {}
+  }
+
+  function cycleTheme() {
+    const next = THEMES[(THEMES.indexOf(state.theme) + 1) % THEMES.length];
+    applyTheme(next);
+    showToast(`Тема: ${THEME_LABELS[next]}`, false);
   }
 
   function formatBytes(n) {
@@ -48,18 +92,12 @@
     return `${m}м`;
   }
 
-  function setMeter(el, pct, invertLowWarn) {
+  function setMeter(el, pct) {
     const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
     el.style.width = clamped + "%";
     el.classList.remove("ok", "warn", "danger");
-    if (invertLowWarn) {
-      if (clamped <= 20) el.classList.add("danger");
-      else if (clamped <= 40) el.classList.add("warn");
-      else el.classList.add("ok");
-    } else {
-      if (clamped >= 90) el.classList.add("danger");
-      else if (clamped >= 75) el.classList.add("warn");
-    }
+    if (clamped >= 90) el.classList.add("danger");
+    else if (clamped >= 75) el.classList.add("warn");
   }
 
   function setBadge(el, active, pausedLabel) {
@@ -76,6 +114,54 @@
     }
   }
 
+  /* Lightweight inline SVG sparkline */
+  function renderSparkline(svgId, values, color, opts) {
+    const svg = $(svgId);
+    if (!svg) return;
+    const nums = (values || []).filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v))).map(Number);
+    const minmaxEl = opts && opts.minmaxId ? $(opts.minmaxId) : null;
+    if (!nums.length) {
+      svg.innerHTML = "";
+      if (minmaxEl) minmaxEl.textContent = "";
+      return;
+    }
+
+    const w = 160;
+    const h = 38;
+    const pad = 4;
+    let min = Math.min(...nums);
+    let max = Math.max(...nums);
+    if (minmaxEl) {
+      const unit = opts && opts.unit ? opts.unit : "";
+      minmaxEl.textContent = min === max ? `${min}${unit}` : `${min}–${max}${unit}`;
+    }
+
+    if (opts && opts.fixedMin !== undefined) min = Math.min(min, opts.fixedMin);
+    if (opts && opts.fixedMax !== undefined) max = Math.max(max, opts.fixedMax);
+    const span = max - min || 1;
+    const step = nums.length > 1 ? w / (nums.length - 1) : 0;
+
+    let lineD = "";
+    const pts = nums.map((v, i) => {
+      const x = nums.length === 1 ? w : i * step;
+      const y = h - pad - ((v - min) / span) * (h - pad * 2);
+      return [x.toFixed(1), y.toFixed(1)];
+    });
+    if (pts.length === 1) {
+      lineD = `M0,${pts[0][1]} L${w},${pts[0][1]}`;
+    } else {
+      lineD = "M" + pts.map((p) => p[0] + "," + p[1]).join(" L");
+    }
+    const last = pts[pts.length - 1];
+    const firstX = pts.length === 1 ? 0 : pts[0][0];
+    const areaD = `${lineD} L${last[0]},${h} L${firstX},${h} Z`;
+
+    svg.innerHTML =
+      `<path d="${areaD}" fill="${color}" fill-opacity="0.14"/>` +
+      `<path d="${lineD}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>` +
+      `<circle cx="${last[0]}" cy="${last[1]}" r="2.6" fill="${color}"/>`;
+  }
+
   async function api(url, opts) {
     const res = await fetch(url, {
       credentials: "same-origin",
@@ -83,11 +169,7 @@
       ...opts
     });
     let data = {};
-    try {
-      data = await res.json();
-    } catch (_) {
-      data = {};
-    }
+    try { data = await res.json(); } catch (_) { data = {}; }
     if (res.status === 401 && url !== "/api/login") {
       showLogin();
       throw new Error("unauthorized");
@@ -107,10 +189,10 @@
   function showApp() {
     $("login-view").classList.add("hidden");
     $("app-view").classList.remove("hidden");
-    $("btn-logout").classList.toggle("hidden", !state.authRequired);
+    $("btn-logout-sb").classList.toggle("hidden", !state.authRequired);
     startPolling();
-    loadStatus();
-    loadLogs();
+    loadStatus(false);
+    loadLogs(true);
     if (state.activeTab === "settings") loadEnv();
     if (state.activeTab === "whitelist") loadWhitelist();
   }
@@ -118,11 +200,15 @@
   function startPolling() {
     stopPolling();
     state.statusTimer = setInterval(() => {
-      if (document.visibilityState === "visible") loadStatus();
+      if (document.visibilityState === "visible") loadStatus(false);
     }, 5000);
     state.logTimer = setInterval(() => {
-      if (document.visibilityState === "visible" && state.activeTab === "overview" && $("log-auto").checked) {
-        loadLogs();
+      if (
+        document.visibilityState === "visible" &&
+        (state.activeTab === "overview" || state.activeTab === "logs") &&
+        $("log-auto").checked
+      ) {
+        loadLogs(false);
       }
     }, 4000);
   }
@@ -132,29 +218,51 @@
     clearInterval(state.logTimer);
     state.statusTimer = null;
     state.logTimer = null;
+    if (state.statusCtrl) { state.statusCtrl.abort(); state.statusCtrl = null; }
+    if (state.logCtrl) { state.logCtrl.abort(); state.logCtrl = null; }
   }
 
   function switchTab(name) {
     state.activeTab = name;
-    document.querySelectorAll(".tab").forEach((btn) => {
+    $("view-title").textContent = TAB_TITLES[name] || "Обзор";
+    document.querySelectorAll("[data-tab]").forEach((btn) => {
       const active = btn.dataset.tab === name;
       btn.classList.toggle("active", active);
-      btn.setAttribute("aria-selected", active ? "true" : "false");
+      if (btn.getAttribute("role") === "tab") {
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      }
     });
     document.querySelectorAll(".tab-panel").forEach((panel) => {
       panel.classList.toggle("active", panel.id === "tab-" + name);
     });
     if (name === "settings") loadEnv();
     if (name === "whitelist") loadWhitelist();
+    if (name === "logs") loadLogs(false);
     if (name === "overview") {
-      loadStatus();
-      loadLogs();
+      loadStatus(false);
+      renderLogViews();
     }
   }
 
-  async function loadStatus() {
+  function applyServiceFilter() {
+    const svc = state.lastSvc || {};
+    document.querySelectorAll("#svc-grid .svc-card").forEach((card) => {
+      const key = card.dataset.svcKey;
+      const on = Boolean(svc[key]);
+      let show = true;
+      if (state.svcFilter === "on") show = on;
+      else if (state.svcFilter === "off") show = !on;
+      card.classList.toggle("hidden", !show);
+    });
+  }
+
+  async function loadStatus(force) {
+    if (state.statusCtrl) state.statusCtrl.abort();
+    const ctrl = new AbortController();
+    state.statusCtrl = ctrl;
     try {
-      const { ok, data } = await api("/api/status");
+      const url = force ? "/api/status?force=1" : "/api/status";
+      const { ok, data } = await api(url, { signal: ctrl.signal });
       if (!ok) return;
 
       const dev = data.device || {};
@@ -166,9 +274,10 @@
       const git = data.git || {};
       const svc = data.services || {};
       const bot = data.bot || {};
+      const hist = data.history || {};
 
-      $("device-model").textContent = dev.model || "Redmi 9A";
-      $("device-os").textContent = dev.os || "Android";
+      $("sb-device-model").textContent = dev.model || "Redmi 9A";
+      $("sb-device-os").textContent = dev.os || "Android";
       $("git-commit").textContent = git.commit || "unknown";
 
       const pill = $("bot-pill");
@@ -182,7 +291,7 @@
         pillText.textContent = "Работает";
       } else if (svc.bot_paused) {
         pill.classList.add("state-warn");
-        pillText.textContent = "На паузе";
+        pillText.textContent = "Пауза";
       } else {
         pill.classList.add("state-off");
         pillText.textContent = "Остановлен";
@@ -190,49 +299,87 @@
 
       $("token-banner").classList.toggle("hidden", Boolean(svc.bot_token_configured));
 
-      // Battery
-      if (bat.available && bat.percentage !== null && bat.percentage !== undefined) {
-        $("bat-pct").textContent = `${bat.percentage}%`;
-        const statusMap = {
-          CHARGING: "Заряжается",
-          FULL: "Заряжен",
-          DISCHARGING: "От батареи",
-          NOT_CHARGING: "Не заряжается"
-        };
-        $("bat-state").textContent = statusMap[bat.status] || bat.status || "--";
-        setMeter($("bat-bar"), bat.percentage, true);
-        $("bat-foot").textContent =
-          bat.temperature !== null && bat.temperature !== undefined
-            ? `Температура ${bat.temperature} °C`
-            : "Температура недоступна";
+      // Overheat / low battery badge
+      const warnPill = $("warn-pill");
+      const warnings = [];
+      if (bat.available && bat.temperature !== null && bat.temperature >= 42) {
+        warnings.push(`${bat.temperature}°C`);
+      }
+      if (bat.available && bat.percentage !== null && bat.percentage <= 20 && bat.status === "DISCHARGING") {
+        warnings.push(`Заряд ${bat.percentage}%`);
+      }
+      if (warnings.length) {
+        warnPill.textContent = "⚠ " + warnings.join(" · ");
+        warnPill.classList.remove("hidden");
       } else {
-        $("bat-pct").textContent = "--";
-        $("bat-state").textContent = "Нет данных";
-        setMeter($("bat-bar"), 0, false);
-        $("bat-foot").textContent = "Установи termux-api на телефоне";
+        warnPill.classList.add("hidden");
       }
 
       // RAM
       if (mem.available) {
         $("ram-pct").textContent = `${mem.percent}%`;
         $("ram-val").textContent = `${formatBytes(mem.used_bytes)} / ${formatBytes(mem.total_bytes)}`;
-        setMeter($("ram-bar"), mem.percent, false);
         $("ram-foot").textContent = `Свободно ${formatBytes(mem.free_bytes)}`;
       } else {
         $("ram-pct").textContent = "--";
         $("ram-val").textContent = "Недоступно";
-        setMeter($("ram-bar"), 0, false);
         $("ram-foot").textContent = "Только Linux / Termux";
       }
+      renderSparkline("spark-ram", hist.ram, mem.percent >= 85 ? "#EF4444" : "#3B82F6", {
+        minmaxId: "ram-minmax",
+        unit: "%",
+        fixedMin: 0,
+        fixedMax: 100
+      });
+
+      // Battery
+      const statusMap = {
+        CHARGING: "Заряжается",
+        FULL: "Заряжен",
+        DISCHARGING: "От батареи",
+        NOT_CHARGING: "Не заряжается"
+      };
+      if (bat.available && bat.percentage !== null && bat.percentage !== undefined) {
+        $("bat-pct").textContent = `${bat.percentage}%`;
+        $("bat-state").textContent = statusMap[bat.status] || bat.status || "--";
+        $("bat-foot").textContent = bat.source === "termux-api" ? "Termux API" : "sysfs";
+      } else {
+        $("bat-pct").textContent = "--";
+        $("bat-state").textContent = "Нет данных";
+        $("bat-foot").textContent = "Установи termux-api";
+      }
+      const batColor = bat.percentage <= 20 ? "#EF4444" : (bat.percentage <= 40 ? "#F59E0B" : "#22C55E");
+      renderSparkline("spark-bat", hist.bat, batColor, {
+        minmaxId: "bat-minmax",
+        unit: "%",
+        fixedMin: 0,
+        fixedMax: 100
+      });
+
+      // Temp
+      if (bat.available && bat.temperature !== null && bat.temperature !== undefined) {
+        $("temp-val").textContent = `${bat.temperature} °C`;
+        $("temp-state").textContent = bat.temperature >= 42 ? "Горячо" : (bat.temperature >= 37 ? "Тепло" : "Норма");
+      } else {
+        $("temp-val").textContent = "-- °C";
+        $("temp-state").textContent = "--";
+      }
+      const tColor = bat.temperature >= 42 ? "#EF4444" : (bat.temperature >= 37 ? "#F59E0B" : "#38BDF8");
+      renderSparkline("spark-temp", hist.temp, tColor, {
+        minmaxId: "temp-minmax",
+        unit: "°"
+      });
 
       // Disk
       $("disk-pct").textContent = `${disk.percent || 0}%`;
       $("disk-val").textContent = `${formatBytes(disk.used_bytes)} / ${formatBytes(disk.total_bytes)}`;
-      setMeter($("disk-bar"), disk.percent || 0, false);
+      setMeter($("disk-bar"), disk.percent || 0);
       $("disk-foot").textContent = `Свободно ${formatBytes(disk.free_bytes)}`;
 
       // Network & uptime
-      $("uptime-val").textContent = sys.uptime_sec !== null ? `Аптайм ${formatUptime(sys.uptime_sec)}` : "--";
+      const up = sys.uptime_sec !== null ? formatUptime(sys.uptime_sec) : "--";
+      $("uptime-val").textContent = up;
+      $("uptime-mini").textContent = up;
       $("ip-val").textContent = net.ip || "--";
       state.lastSshCmd = net.ssh_cmd || "";
       $("copy-ssh").textContent = state.lastSshCmd || "ssh --";
@@ -240,19 +387,21 @@
         const parts = [];
         if (net.wifi.ssid) parts.push(net.wifi.ssid);
         if (net.wifi.rssi !== null && net.wifi.rssi !== undefined) parts.push(`${net.wifi.rssi} dBm`);
-        $("wifi-foot").textContent = parts.join(" / ") || "Wi-Fi подключён";
+        $("wifi-foot").textContent = parts.join(" · ") || "Подключён";
       } else {
-        $("wifi-foot").textContent = net.panel_url || "";
+        $("wifi-foot").textContent = net.panel_url || "--";
       }
 
       // Services
+      state.lastSvc = svc;
       setBadge($("svc-bot"), svc.bot, svc.bot_paused ? "пауза" : null);
       setBadge($("svc-deploy"), svc.deploy);
       setBadge($("svc-panel"), svc.panel);
       setBadge($("svc-sshd"), svc.sshd);
+      applyServiceFilter();
 
       $("git-subject").textContent = git.subject || "--";
-      $("git-running").textContent = git.running_commit || "--";
+      $("git-running").textContent = git.running_commit ? `код: ${git.running_commit}` : "";
 
       // Bot stats
       $("st-cached").textContent = bot.total_cached || 0;
@@ -261,24 +410,97 @@
       $("st-dlok").textContent = bot.downloads_ok || 0;
       $("st-hits").textContent = bot.cache_hits || 0;
       $("st-dlerr").textContent = bot.downloads_err || 0;
+      $("st-clips").textContent = bot.clips_ok || 0;
     } catch (e) {
-      if (e.message !== "unauthorized") {
+      if (e.name !== "AbortError" && e.message !== "unauthorized") {
         // Ignore transient network blips
       }
+    } finally {
+      if (state.statusCtrl === ctrl) state.statusCtrl = null;
     }
   }
 
-  async function loadLogs() {
+  /* Fast highlighted log renderer */
+  function classifyLine(line) {
+    if (RE_ERR.test(line)) return "lvl-err";
+    if (RE_WARN.test(line)) return "lvl-warn";
+    if (RE_OK.test(line)) return "lvl-ok";
+    return "";
+  }
+
+  function renderHighlightedLines(container, lines, limit) {
+    const atBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 60;
+    const frag = document.createDocumentFragment();
+    const slice = limit && lines.length > limit ? lines.slice(-limit) : lines;
+    if (!slice.length) {
+      const empty = document.createElement("div");
+      empty.className = "log-empty";
+      empty.textContent = "Нет строк по фильтру.";
+      frag.appendChild(empty);
+    } else {
+      for (let i = 0; i < slice.length; i += 1) {
+        const line = slice[i];
+        const div = document.createElement("div");
+        const cls = classifyLine(line);
+        div.className = cls ? `log-line ${cls}` : "log-line";
+        div.textContent = line;
+        frag.appendChild(div);
+      }
+    }
+    container.textContent = "";
+    container.appendChild(frag);
+    if (atBottom) container.scrollTop = container.scrollHeight;
+  }
+
+  function getFilteredLines() {
+    const raw = state.lastLogs ? state.lastLogs.split("\n") : [];
+    const q = state.logSearch.trim().toLowerCase();
+    const lvl = state.logLevel;
+    if (!q && lvl === "all") return raw;
+    return raw.filter((line) => {
+      if (q && !line.toLowerCase().includes(q)) return false;
+      if (lvl === "err") return RE_ERR.test(line);
+      if (lvl === "warn") return RE_WARN.test(line) || RE_ERR.test(line);
+      return true;
+    });
+  }
+
+  function renderLogViews() {
+    const rawLines = state.lastLogs ? state.lastLogs.split("\n") : [];
+    const filtered = getFilteredLines();
+    if (state.activeTab === "overview") {
+      renderHighlightedLines($("log-preview"), rawLines, 40);
+      $("mini-log-meta").textContent = `${rawLines.length} строк · ${formatBytes(state.lastLogBytes)}`;
+    } else if (state.activeTab === "logs") {
+      renderHighlightedLines($("log-output"), filtered, state.logLines);
+      const errCount = rawLines.reduce((acc, l) => acc + (RE_ERR.test(l) ? 1 : 0), 0);
+      $("log-stats").textContent =
+        `Показано ${filtered.length} из ${rawLines.length} строк · Ошибок: ${errCount} · ${formatBytes(state.lastLogBytes)}`;
+    }
+  }
+
+  async function loadLogs(resetSig) {
+    if (resetSig) state.logSig = "";
+    if (state.logCtrl) state.logCtrl.abort();
+    const ctrl = new AbortController();
+    state.logCtrl = ctrl;
     try {
-      const { ok, data } = await api(`/api/logs?source=${encodeURIComponent(state.logSource)}&lines=150`);
+      const qs = new URLSearchParams({
+        source: state.logSource,
+        lines: String(state.activeTab === "logs" ? state.logLines : 120),
+        since: state.logSig
+      });
+      const { ok, data } = await api(`/api/logs?${qs.toString()}`, { signal: ctrl.signal });
       if (!ok) return;
-      const box = $("log-output");
-      const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+      state.lastLogBytes = data.size_bytes || state.lastLogBytes;
+      if (data.unchanged) return;
+      state.logSig = data.sig || "";
       state.lastLogs = data.text || "";
-      box.textContent = state.lastLogs || "(пусто)";
-      if (atBottom) box.scrollTop = box.scrollHeight;
-    } catch (_) {
-      // ignore
+      renderLogViews();
+    } catch (e) {
+      if (e.name !== "AbortError") { /* ignore */ }
+    } finally {
+      if (state.logCtrl === ctrl) state.logCtrl = null;
     }
   }
 
@@ -289,19 +511,14 @@
         method: "POST",
         body: JSON.stringify({ action })
       });
-      if (ok) {
-        showToast(data.message || "Готово", false);
-      } else {
-        showToast(data.error || "Ошибка выполнения", true);
-      }
+      if (ok) showToast(data.message || "Готово", false);
+      else showToast(data.error || "Ошибка выполнения", true);
       setTimeout(() => {
-        loadStatus();
-        loadLogs();
+        loadStatus(true);
+        loadLogs(true);
       }, action === "restart_bot" || action === "restart_panel" ? 1800 : 400);
     } catch (e) {
-      if (e.message !== "unauthorized") {
-        showToast("Нет связи с сервером", true);
-      }
+      if (e.message !== "unauthorized") showToast("Нет связи с сервером", true);
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -338,16 +555,13 @@
         method: "POST",
         body: JSON.stringify(payload)
       });
-      if (!ok) {
-        showToast(data.error || "Ошибка сохранения", true);
-        return;
-      }
+      if (!ok) { showToast(data.error || "Ошибка сохранения", true); return; }
       showToast(data.message || "Настройки сохранены", false);
       loadEnv();
-      loadStatus();
+      loadStatus(true);
       if (payload.PANEL_PIN) {
         state.authRequired = true;
-        $("btn-logout").classList.remove("hidden");
+        $("btn-logout-sb").classList.remove("hidden");
       }
     } catch (err) {
       if (err.message !== "unauthorized") showToast("Ошибка связи", true);
@@ -371,22 +585,19 @@
       return;
     }
 
+    const frag = document.createDocumentFragment();
     items.forEach((item) => {
       const row = document.createElement("div");
       row.className = "wl-row";
 
       const info = document.createElement("div");
-      info.className = "wl-info";
-
       const title = document.createElement("div");
       title.className = "wl-title mono";
       const extra = item.username ? ` @${item.username}` : (item.first_name ? ` ${item.first_name}` : "");
       title.textContent = `${item.user_id}${extra}`;
-
       const meta = document.createElement("div");
       meta.className = "wl-meta";
       meta.textContent = item.note || "Без заметки";
-
       info.appendChild(title);
       info.appendChild(meta);
 
@@ -399,18 +610,15 @@
           method: "POST",
           body: JSON.stringify({ action: "remove", user_id: item.user_id })
         });
-        if (res.ok) {
-          showToast(res.data.message || "Удалено", false);
-          renderWhitelist(res.data);
-        } else {
-          showToast(res.data.error || "Ошибка", true);
-        }
+        if (res.ok) { showToast(res.data.message || "Удалено", false); renderWhitelist(res.data); }
+        else showToast(res.data.error || "Ошибка", true);
       });
 
       row.appendChild(info);
       row.appendChild(del);
-      container.appendChild(row);
+      frag.appendChild(row);
     });
+    container.appendChild(frag);
   }
 
   async function loadWhitelist() {
@@ -428,6 +636,76 @@
     } catch (_) {
       showToast("Не удалось скопировать", true);
     }
+  }
+
+  /* Command Palette (Ctrl+K) */
+  const PALETTE_COMMANDS = [
+    { label: "Перейти: Обзор", hint: "раздел", run: () => switchTab("overview") },
+    { label: "Перейти: Логи", hint: "раздел", run: () => switchTab("logs") },
+    { label: "Перейти: Вайтлист", hint: "раздел", run: () => switchTab("whitelist") },
+    { label: "Перейти: Настройки (.env)", hint: "раздел", run: () => switchTab("settings") },
+    { label: "Перейти: Терминал", hint: "раздел", run: () => switchTab("terminal") },
+    { label: "Бот: Перезапустить", hint: "действие", run: () => runAction("restart_bot") },
+    { label: "Бот: Запустить", hint: "действие", run: () => runAction("start_bot") },
+    { label: "Бот: Остановить", hint: "действие", run: () => runAction("stop_bot") },
+    { label: "Сервер: Обновить с GitHub", hint: "действие", run: () => runAction("force_update") },
+    { label: "Сервер: Обновить yt-dlp", hint: "действие", run: () => runAction("update_ytdlp") },
+    { label: "Сервер: Wake-Lock", hint: "действие", run: () => runAction("wakelock") },
+    { label: "Сервер: Запустить SSH", hint: "действие", run: () => runAction("start_sshd") },
+    { label: "Панель: Перезапустить", hint: "действие", run: () => runAction("restart_panel") },
+    { label: "Тема: Переключить (Dark/OLED/Light)", hint: "вид", run: () => cycleTheme() }
+  ];
+
+  function renderPaletteList() {
+    const q = $("palette-input").value.trim().toLowerCase();
+    state.paletteItems = PALETTE_COMMANDS.filter((c) => !q || c.label.toLowerCase().includes(q));
+    if (state.paletteIdx >= state.paletteItems.length) state.paletteIdx = 0;
+    const list = $("palette-list");
+    list.textContent = "";
+    if (!state.paletteItems.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = "Ничего не найдено";
+      list.appendChild(empty);
+      return;
+    }
+    state.paletteItems.forEach((item, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = idx === state.paletteIdx ? "palette-item selected" : "palette-item";
+      const lbl = document.createElement("span");
+      lbl.textContent = item.label;
+      const hint = document.createElement("span");
+      hint.className = "muted";
+      hint.textContent = item.hint;
+      btn.appendChild(lbl);
+      btn.appendChild(hint);
+      btn.addEventListener("click", () => {
+        closePalette();
+        item.run();
+      });
+      list.appendChild(btn);
+    });
+  }
+
+  function openPalette() {
+    $("palette-backdrop").classList.remove("hidden");
+    $("palette-input").value = "";
+    state.paletteIdx = 0;
+    renderPaletteList();
+    setTimeout(() => $("palette-input").focus(), 20);
+  }
+
+  function closePalette() {
+    $("palette-backdrop").classList.add("hidden");
+  }
+
+  function debounce(fn, ms) {
+    let t = null;
+    return (...args) => {
+      clearTimeout(t);
+      t = setTimeout(() => fn(...args), ms);
+    };
   }
 
   function bindEvents() {
@@ -454,23 +732,28 @@
       }
     });
 
-    $("btn-logout").addEventListener("click", async () => {
-      try {
-        await api("/api/logout", { method: "POST" });
-      } catch (_) {}
+    $("btn-logout-sb").addEventListener("click", async () => {
+      try { await api("/api/logout", { method: "POST" }); } catch (_) {}
       showLogin();
     });
 
     $("btn-refresh").addEventListener("click", () => {
-      loadStatus();
-      loadLogs();
+      loadStatus(true);
+      loadLogs(true);
       showToast("Обновлено", false);
     });
 
-    document.querySelectorAll(".tab").forEach((btn) => {
-      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    $("btn-theme").addEventListener("click", cycleTheme);
+    $("btn-theme-top").addEventListener("click", cycleTheme);
+
+    $("btn-rail").addEventListener("click", () => {
+      const rail = $("sidebar").classList.toggle("rail");
+      try { localStorage.setItem("panel_rail", rail ? "1" : "0"); } catch (_) {}
     });
 
+    document.querySelectorAll("[data-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
     document.querySelectorAll("[data-goto]").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.goto));
     });
@@ -483,16 +766,80 @@
       });
     });
 
-    document.querySelectorAll("[data-log]").forEach((btn) => {
+    // Service filter
+    document.querySelectorAll("[data-svc-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.logSource = btn.dataset.log;
-        document.querySelectorAll("[data-log]").forEach((b) => b.classList.toggle("active", b === btn));
-        loadLogs();
+        state.svcFilter = btn.dataset.svcFilter;
+        document.querySelectorAll("[data-svc-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+        applyServiceFilter();
       });
     });
 
-    $("btn-copy-logs").addEventListener("click", () => copyText(state.lastLogs, "Логи скопированы"));
+    // Log source sync across Overview & Logs tabs
+    document.querySelectorAll("[data-log]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.logSource = btn.dataset.log;
+        document.querySelectorAll("[data-log]").forEach((b) => {
+          b.classList.toggle("active", b.dataset.log === state.logSource);
+        });
+        loadLogs(true);
+      });
+    });
+
+    // Log level filter
+    document.querySelectorAll("[data-level]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.logLevel = btn.dataset.level;
+        document.querySelectorAll("[data-level]").forEach((b) => b.classList.toggle("active", b === btn));
+        renderLogViews();
+      });
+    });
+
+    $("log-lines").addEventListener("change", (e) => {
+      state.logLines = Number(e.target.value) || 300;
+      loadLogs(true);
+    });
+
+    const onSearch = debounce(() => {
+      state.logSearch = $("log-search").value;
+      $("log-search-clear").classList.toggle("hidden", !state.logSearch);
+      renderLogViews();
+    }, 120);
+    $("log-search").addEventListener("input", onSearch);
+    $("log-search-clear").addEventListener("click", () => {
+      $("log-search").value = "";
+      state.logSearch = "";
+      $("log-search-clear").classList.add("hidden");
+      renderLogViews();
+    });
+
+    const logOut = $("log-output");
+    logOut.addEventListener("scroll", () => {
+      const far = logOut.scrollHeight - logOut.scrollTop - logOut.clientHeight > 80;
+      $("btn-scroll-bottom").classList.toggle("hidden", !far);
+    });
+    $("btn-scroll-bottom").addEventListener("click", () => {
+      logOut.scrollTop = logOut.scrollHeight;
+      $("btn-scroll-bottom").classList.add("hidden");
+    });
+
+    $("btn-copy-logs").addEventListener("click", () => {
+      const filtered = getFilteredLines().join("\n");
+      copyText(filtered || state.lastLogs, "Логи скопированы");
+    });
+    $("btn-dl-logs").addEventListener("click", () => {
+      window.location.href = `/api/logs?source=${encodeURIComponent(state.logSource)}&download=1`;
+    });
     $("copy-ssh").addEventListener("click", () => copyText(state.lastSshCmd, "SSH команда скопирована"));
+
+    // Password visibility toggles
+    document.querySelectorAll("[data-toggle-pass]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const input = $(btn.dataset.togglePass);
+        if (!input) return;
+        input.type = input.type === "password" ? "text" : "password";
+      });
+    });
 
     $("env-form").addEventListener("submit", saveEnv);
 
@@ -501,12 +848,8 @@
         method: "POST",
         body: JSON.stringify({ action: "toggle" })
       });
-      if (res.ok) {
-        showToast(res.data.message || "Обновлено", false);
-        renderWhitelist(res.data);
-      } else {
-        showToast(res.data.error || "Ошибка", true);
-      }
+      if (res.ok) { showToast(res.data.message || "Обновлено", false); renderWhitelist(res.data); }
+      else showToast(res.data.error || "Ошибка", true);
     });
 
     $("wl-add-form").addEventListener("submit", async (e) => {
@@ -551,9 +894,69 @@
         if (err.message !== "unauthorized") out.textContent = "Ошибка связи с панелью.";
       }
     });
+
+    // Command palette events
+    $("btn-palette").addEventListener("click", openPalette);
+    $("palette-backdrop").addEventListener("click", (e) => {
+      if (e.target === $("palette-backdrop")) closePalette();
+    });
+    $("palette-input").addEventListener("input", () => {
+      state.paletteIdx = 0;
+      renderPaletteList();
+    });
+    $("palette-input").addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (state.paletteItems.length) {
+          state.paletteIdx = (state.paletteIdx + 1) % state.paletteItems.length;
+          renderPaletteList();
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (state.paletteItems.length) {
+          state.paletteIdx = (state.paletteIdx - 1 + state.paletteItems.length) % state.paletteItems.length;
+          renderPaletteList();
+        }
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        const item = state.paletteItems[state.paletteIdx];
+        if (item) { closePalette(); item.run(); }
+      } else if (e.key === "Escape") {
+        closePalette();
+      }
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        if ($("app-view").classList.contains("hidden")) return;
+        e.preventDefault();
+        if ($("palette-backdrop").classList.contains("hidden")) openPalette();
+        else closePalette();
+      }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && !$("app-view").classList.contains("hidden")) {
+        loadStatus(false);
+        if ((state.activeTab === "overview" || state.activeTab === "logs") && $("log-auto").checked) {
+          loadLogs(false);
+        }
+      }
+    });
   }
 
   async function init() {
+    try {
+      const savedTheme = localStorage.getItem("panel_theme");
+      if (savedTheme) applyTheme(savedTheme);
+      else applyTheme("dark");
+      if (localStorage.getItem("panel_rail") === "1") {
+        $("sidebar").classList.add("rail");
+      }
+    } catch (_) {
+      applyTheme("dark");
+    }
+
     bindEvents();
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
@@ -562,11 +965,8 @@
       const { data } = await api("/api/auth/status");
       state.authRequired = Boolean(data.auth_required);
       state.authenticated = Boolean(data.authenticated);
-      if (state.authRequired && !state.authenticated) {
-        showLogin();
-      } else {
-        showApp();
-      }
+      if (state.authRequired && !state.authenticated) showLogin();
+      else showApp();
     } catch (_) {
       showApp();
     }

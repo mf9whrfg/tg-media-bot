@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="ru" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="theme-color" content="#ECEFF3">
-  <title>Redmi 9A — Панель сервера</title>
+  <meta name="theme-color" content="#0D1117">
+  <title>Redmi 9A — Home Panel</title>
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon.svg">
@@ -13,279 +13,492 @@
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <!-- Экран входа по PIN -->
+  <!-- Вход по PIN -->
   <section id="login-view" class="login-screen hidden">
-    <div class="login-plate">
+    <div class="login-card">
       <div class="login-brand">
-        <img src="/icon.svg" alt="" width="36" height="36">
+        <img src="/icon.svg" alt="" width="40" height="40">
         <div>
-          <h1>Redmi 9A</h1>
-          <p class="muted">Управление сервером tg-media-bot</p>
+          <h1>Redmi 9A Server</h1>
+          <p class="muted">Управление tg-media-bot</p>
         </div>
       </div>
       <form id="login-form" autocomplete="off">
         <label for="pin-input" class="field-label">PIN-код доступа</label>
-        <input
-          id="pin-input"
-          type="password"
-          inputmode="numeric"
-          placeholder="Введи PIN"
-          required
-        >
+        <div class="input-with-btn">
+          <input id="pin-input" type="password" inputmode="numeric" placeholder="Введи PIN" required>
+          <button type="button" class="icon-btn eye-btn" data-toggle-pass="pin-input" aria-label="Показать PIN">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
         <div id="login-error" class="form-error hidden"></div>
         <button type="submit" class="btn btn-primary btn-block">Войти</button>
       </form>
     </div>
   </section>
 
-  <!-- Основной интерфейс -->
-  <div id="app-view" class="app-shell hidden">
-    <header class="topbar">
-      <div class="topbar-left">
-        <img src="/icon.svg" alt="" width="28" height="28" class="brand-icon">
-        <div class="brand-text">
-          <div class="brand-title">
-            <span id="device-model">Redmi 9A</span>
-            <span id="bot-pill" class="state-pill state-off">
-              <span class="dot"></span>
-              <span id="bot-pill-text">Загрузка</span>
-            </span>
-          </div>
-          <div class="brand-sub">
-            <span id="device-os">Android</span>
-            <span class="sep"></span>
-            <span class="mono" id="git-commit">-------</span>
-          </div>
+  <!-- Основной интерфейс в стиле Homedroid -->
+  <div id="app-view" class="shell hidden">
+    <!-- Боковое меню (десктоп) -->
+    <aside id="sidebar" class="sidebar" aria-label="Навигация">
+      <div class="sb-brand">
+        <img src="/icon.svg" alt="" width="30" height="30" class="sb-logo">
+        <div class="sb-brand-text">
+          <div class="sb-title" id="sb-device-model">Redmi 9A</div>
+          <div class="sb-sub" id="sb-device-os">Android</div>
         </div>
+        <button id="btn-rail" type="button" class="icon-btn sb-collapse" title="Свернуть панель" aria-label="Свернуть панель">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>
+        </button>
       </div>
-      <div class="topbar-right">
-        <button id="btn-refresh" type="button" class="btn btn-ghost">Обновить</button>
-        <button id="btn-logout" type="button" class="btn btn-ghost hidden">Выйти</button>
+
+      <nav class="sb-nav" role="tablist">
+        <button type="button" class="nav-item active" data-tab="overview" role="tab" aria-selected="true" title="Обзор">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>Обзор</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="logs" role="tab" aria-selected="false" title="Логи">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg>
+          <span>Логи</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="whitelist" role="tab" aria-selected="false" title="Вайтлист">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span>Вайтлист</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="settings" role="tab" aria-selected="false" title="Настройки">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>Настройки</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="terminal" role="tab" aria-selected="false" title="Терминал">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 17l6-6-6-6M12 19h8"/></svg>
+          <span>Терминал</span>
+        </button>
+      </nav>
+
+      <div class="sb-foot">
+        <button id="btn-theme" type="button" class="nav-item" title="Сменить тему">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span id="theme-label">Тёмная</span>
+        </button>
+        <button id="btn-logout-sb" type="button" class="nav-item hidden" title="Выйти">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>
+          <span>Выйти</span>
+        </button>
       </div>
-    </header>
+    </aside>
 
-    <div id="token-banner" class="alert-banner hidden">
-      <span>Токен Telegram-бота ещё не задан. Перейди во вкладку «Настройки», вставь <code>BOT_TOKEN</code> и сохрани.</span>
-      <button type="button" class="btn btn-primary btn-sm" data-goto="settings">Открыть настройки</button>
-    </div>
-
-    <nav class="tabs" role="tablist">
-      <button type="button" class="tab active" data-tab="overview" role="tab" aria-selected="true">Обзор</button>
-      <button type="button" class="tab" data-tab="settings" role="tab" aria-selected="false">Настройки</button>
-      <button type="button" class="tab" data-tab="whitelist" role="tab" aria-selected="false">Вайтлист</button>
-      <button type="button" class="tab" data-tab="terminal" role="tab" aria-selected="false">Терминал</button>
-    </nav>
-
-    <main class="content">
-      <!-- ОБЗОР -->
-      <section id="tab-overview" class="tab-panel active">
-        <div class="telemetry-strip">
-          <div class="metric-cell">
-            <div class="metric-head">
-              <span>Батарея</span>
-              <span id="bat-state" class="muted">--</span>
-            </div>
-            <div class="metric-value" id="bat-pct">--%</div>
-            <div class="meter"><div id="bat-bar" class="meter-fill" style="width:0%"></div></div>
-            <div class="metric-foot" id="bat-foot">Температура --</div>
-          </div>
-
-          <div class="metric-cell">
-            <div class="metric-head">
-              <span>Оперативная память</span>
-              <span id="ram-pct" class="muted">--%</span>
-            </div>
-            <div class="metric-value" id="ram-val">--</div>
-            <div class="meter"><div id="ram-bar" class="meter-fill" style="width:0%"></div></div>
-            <div class="metric-foot" id="ram-foot">Свободно --</div>
-          </div>
-
-          <div class="metric-cell">
-            <div class="metric-head">
-              <span>Хранилище</span>
-              <span id="disk-pct" class="muted">--%</span>
-            </div>
-            <div class="metric-value" id="disk-val">--</div>
-            <div class="meter"><div id="disk-bar" class="meter-fill" style="width:0%"></div></div>
-            <div class="metric-foot" id="disk-foot">Свободно --</div>
-          </div>
-
-          <div class="metric-cell">
-            <div class="metric-head">
-              <span>Сеть и аптайм</span>
-              <span id="uptime-val" class="muted">--</span>
-            </div>
-            <div class="metric-value mono" id="ip-val">--</div>
-            <div class="chip-row">
-              <button type="button" class="copy-chip mono" id="copy-ssh" title="Скопировать SSH команду">ssh --</button>
-            </div>
-            <div class="metric-foot" id="wifi-foot">Wi-Fi не определён</div>
-          </div>
+    <!-- Правая рабочая область -->
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="view-title">Обзор</h1>
+          <span id="bot-pill" class="state-pill state-off">
+            <span class="dot"></span>
+            <span id="bot-pill-text">Загрузка</span>
+          </span>
+          <span id="warn-pill" class="state-pill state-warn hidden"></span>
         </div>
+        <div class="topbar-right">
+          <button id="btn-palette" type="button" class="btn btn-sm btn-ghost cmd-trigger" title="Команды (Ctrl+K)">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+            <span class="cmd-label">Поиск</span>
+            <kbd>Ctrl K</kbd>
+          </button>
+          <button id="btn-refresh" type="button" class="icon-btn" title="Обновить сейчас" aria-label="Обновить">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 4v6h-6M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+          </button>
+          <button id="btn-theme-top" type="button" class="icon-btn mobile-only" title="Сменить тему" aria-label="Сменить тему">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </button>
+        </div>
+      </header>
 
-        <div class="deck">
-          <div class="deck-left">
-            <section class="plate">
-              <h2>Управление ботом</h2>
-              <div class="btn-grid-3">
-                <button type="button" class="btn btn-ok" data-action="start_bot">Запустить</button>
-                <button type="button" class="btn btn-primary" data-action="restart_bot">Перезапустить</button>
-                <button type="button" class="btn btn-danger" data-action="stop_bot">Остановить</button>
-              </div>
-              <h3 class="subhead">Обслуживание сервера</h3>
-              <div class="btn-grid-2">
-                <button type="button" class="btn" data-action="force_update">Обновить с GitHub</button>
-                <button type="button" class="btn" data-action="update_ytdlp">Обновить yt-dlp</button>
-                <button type="button" class="btn" data-action="clear_cache" data-confirm="Точно очистить весь кэш cache.db?">Очистить кэш</button>
-                <button type="button" class="btn" data-action="wakelock">Wake-Lock</button>
-                <button type="button" class="btn" data-action="restart_deploy">Перезапуск деплоя</button>
-                <button type="button" class="btn" data-action="start_sshd">Запустить SSH</button>
-              </div>
-            </section>
+      <div id="token-banner" class="alert-banner hidden">
+        <span>Токен бота ещё не задан. Вставь <code>BOT_TOKEN</code> в настройках.</span>
+        <button type="button" class="btn btn-primary btn-sm" data-goto="settings">Открыть</button>
+      </div>
 
-            <section class="plate">
-              <h2>Сервисы и версия</h2>
-              <div class="service-list">
-                <div class="service-row">
-                  <span class="service-name">Telegram-бот <span class="muted">(bot)</span></span>
-                  <span id="svc-bot" class="badge">off</span>
-                </div>
-                <div class="service-row">
-                  <span class="service-name">Автодеплой <span class="muted">(deploy)</span></span>
-                  <span id="svc-deploy" class="badge">off</span>
-                </div>
-                <div class="service-row">
-                  <span class="service-name">Веб-панель <span class="muted">(panel)</span></span>
-                  <span id="svc-panel" class="badge">off</span>
-                </div>
-                <div class="service-row">
-                  <span class="service-name">SSH-сервер <span class="muted">(8022)</span></span>
-                  <span id="svc-sshd" class="badge">off</span>
-                </div>
+      <main class="content">
+        <!-- ОБЗОР -->
+        <section id="tab-overview" class="tab-panel active">
+          <!-- Полоса метрик со спарклайнами -->
+          <div class="vitals-grid">
+            <div class="card vital-card">
+              <div class="vital-head">
+                <span class="vital-label">Память RAM</span>
+                <span id="ram-pct" class="vital-badge">--%</span>
               </div>
-              <div class="kv-grid">
-                <div><span class="muted">Последний коммит</span><span id="git-subject" class="kv-val">--</span></div>
-                <div><span class="muted">Работающий код</span><span id="git-running" class="kv-val mono">--</span></div>
+              <div class="vital-val" id="ram-val">--</div>
+              <div class="spark-wrap">
+                <svg id="spark-ram" class="sparkline" viewBox="0 0 160 38" preserveAspectRatio="none"></svg>
               </div>
-            </section>
+              <div class="vital-foot">
+                <span id="ram-foot">Свободно --</span>
+                <span id="ram-minmax" class="mono muted"></span>
+              </div>
+            </div>
 
-            <section class="plate">
-              <h2>Сводка бота</h2>
-              <div class="stats-grid">
-                <div class="stat-item"><span class="muted">В кэше</span><strong id="st-cached">0</strong></div>
-                <div class="stat-item"><span class="muted">Размер БД</span><strong id="st-dbsize">0 Б</strong></div>
-                <div class="stat-item"><span class="muted">Пользователей</span><strong id="st-users">0</strong></div>
-                <div class="stat-item"><span class="muted">Загрузок</span><strong id="st-dlok">0</strong></div>
-                <div class="stat-item"><span class="muted">Попаданий в кэш</span><strong id="st-hits">0</strong></div>
-                <div class="stat-item"><span class="muted">Ошибок</span><strong id="st-dlerr">0</strong></div>
+            <div class="card vital-card">
+              <div class="vital-head">
+                <span class="vital-label">Батарея</span>
+                <span id="bat-state" class="vital-badge">--</span>
               </div>
-            </section>
+              <div class="vital-val" id="bat-pct">--%</div>
+              <div class="spark-wrap">
+                <svg id="spark-bat" class="sparkline" viewBox="0 0 160 38" preserveAspectRatio="none"></svg>
+              </div>
+              <div class="vital-foot">
+                <span id="bat-foot">Источник --</span>
+                <span id="bat-minmax" class="mono muted"></span>
+              </div>
+            </div>
+
+            <div class="card vital-card">
+              <div class="vital-head">
+                <span class="vital-label">Температура</span>
+                <span id="temp-state" class="vital-badge">--</span>
+              </div>
+              <div class="vital-val" id="temp-val">-- °C</div>
+              <div class="spark-wrap">
+                <svg id="spark-temp" class="sparkline" viewBox="0 0 160 38" preserveAspectRatio="none"></svg>
+              </div>
+              <div class="vital-foot">
+                <span id="temp-foot">Датчик батареи</span>
+                <span id="temp-minmax" class="mono muted"></span>
+              </div>
+            </div>
+
+            <div class="card vital-card">
+              <div class="vital-head">
+                <span class="vital-label">Хранилище</span>
+                <span id="disk-pct" class="vital-badge">--%</span>
+              </div>
+              <div class="vital-val" id="disk-val">--</div>
+              <div class="meter"><div id="disk-bar" class="meter-fill" style="width:0%"></div></div>
+              <div class="vital-foot">
+                <span id="disk-foot">Свободно --</span>
+                <span id="uptime-mini" class="mono muted">--</span>
+              </div>
+            </div>
           </div>
 
-          <div class="deck-right">
-            <section class="plate plate-logs">
-              <div class="logs-head">
+          <!-- Сеть / быстрый доступ -->
+          <div class="net-strip card">
+            <div class="net-item">
+              <span class="muted">Локальный IP</span>
+              <strong class="mono" id="ip-val">--</strong>
+            </div>
+            <div class="net-item">
+              <span class="muted">Wi-Fi</span>
+              <strong id="wifi-foot">--</strong>
+            </div>
+            <div class="net-item">
+              <span class="muted">Аптайм</span>
+              <strong id="uptime-val">--</strong>
+            </div>
+            <div class="net-item">
+              <span class="muted">Версия</span>
+              <strong class="mono"><span id="git-commit">-------</span></strong>
+            </div>
+            <button type="button" class="copy-chip mono" id="copy-ssh" title="Скопировать SSH">ssh --</button>
+          </div>
+
+          <!-- Сервисы + Обслуживание -->
+          <div class="grid-2">
+            <section class="card">
+              <div class="card-head">
+                <h2>Сервисы</h2>
+                <div class="seg-group" id="svc-filter" role="group" aria-label="Фильтр сервисов">
+                  <button type="button" class="seg active" data-svc-filter="all">Все</button>
+                  <button type="button" class="seg" data-svc-filter="on">Активные</button>
+                  <button type="button" class="seg" data-svc-filter="off">Стоп</button>
+                </div>
+              </div>
+              <div class="svc-grid" id="svc-grid">
+                <div class="svc-card" data-svc-key="bot">
+                  <div class="svc-top">
+                    <div>
+                      <div class="svc-name">Telegram-бот</div>
+                      <div class="svc-meta muted mono">tmux: bot</div>
+                    </div>
+                    <span id="svc-bot" class="badge off">остановлен</span>
+                  </div>
+                  <div class="svc-actions">
+                    <button type="button" class="btn btn-sm btn-ok" data-action="start_bot">Старт</button>
+                    <button type="button" class="btn btn-sm btn-primary" data-action="restart_bot">Рестарт</button>
+                    <button type="button" class="btn btn-sm btn-danger" data-action="stop_bot">Стоп</button>
+                  </div>
+                </div>
+
+                <div class="svc-card" data-svc-key="deploy">
+                  <div class="svc-top">
+                    <div>
+                      <div class="svc-name">Автодеплой</div>
+                      <div class="svc-meta muted mono">tmux: deploy</div>
+                    </div>
+                    <span id="svc-deploy" class="badge off">остановлен</span>
+                  </div>
+                  <div class="svc-actions">
+                    <button type="button" class="btn btn-sm" data-action="restart_deploy">Перезапуск</button>
+                    <button type="button" class="btn btn-sm" data-action="force_update">Обновить</button>
+                  </div>
+                </div>
+
+                <div class="svc-card" data-svc-key="panel">
+                  <div class="svc-top">
+                    <div>
+                      <div class="svc-name">Веб-панель</div>
+                      <div class="svc-meta muted mono">tmux: panel</div>
+                    </div>
+                    <span id="svc-panel" class="badge off">остановлен</span>
+                  </div>
+                  <div class="svc-actions">
+                    <button type="button" class="btn btn-sm" data-action="restart_panel">Перезапуск</button>
+                  </div>
+                </div>
+
+                <div class="svc-card" data-svc-key="sshd">
+                  <div class="svc-top">
+                    <div>
+                      <div class="svc-name">SSH-сервер</div>
+                      <div class="svc-meta muted mono">порт 8022</div>
+                    </div>
+                    <span id="svc-sshd" class="badge off">остановлен</span>
+                  </div>
+                  <div class="svc-actions">
+                    <button type="button" class="btn btn-sm" data-action="start_sshd">Запустить</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <div class="stack">
+              <section class="card">
+                <div class="card-head">
+                  <h2>Обслуживание</h2>
+                  <span id="git-running" class="mono muted small">--</span>
+                </div>
+                <div class="btn-grid-2">
+                  <button type="button" class="btn" data-action="force_update">Обновить с GitHub</button>
+                  <button type="button" class="btn" data-action="update_ytdlp">Обновить yt-dlp</button>
+                  <button type="button" class="btn" data-action="wakelock">Wake-Lock</button>
+                  <button type="button" class="btn btn-danger-outline" data-action="clear_cache" data-confirm="Точно очистить весь кэш cache.db?">Очистить кэш</button>
+                </div>
+                <div class="commit-line muted" id="git-subject">--</div>
+              </section>
+
+              <section class="card">
+                <div class="card-head">
+                  <h2>Сводка бота</h2>
+                  <span id="st-dbsize" class="mono muted small">0 Б</span>
+                </div>
+                <div class="stats-grid">
+                  <div class="stat-item"><span class="muted">В кэше</span><strong id="st-cached">0</strong></div>
+                  <div class="stat-item"><span class="muted">Пользователей</span><strong id="st-users">0</strong></div>
+                  <div class="stat-item"><span class="muted">Загрузок</span><strong id="st-dlok">0</strong></div>
+                  <div class="stat-item"><span class="muted">Кэш-хиты</span><strong id="st-hits">0</strong></div>
+                  <div class="stat-item"><span class="muted">Ошибок</span><strong id="st-dlerr">0</strong></div>
+                  <div class="stat-item"><span class="muted">Клипов</span><strong id="st-clips">0</strong></div>
+                </div>
+              </section>
+            </div>
+          </div>
+
+          <!-- Превью живых логов -->
+          <section class="card">
+            <div class="card-head">
+              <div class="head-group">
+                <h2>Живые логи</h2>
+                <div class="seg-group" role="group">
+                  <button type="button" class="seg active" data-log="bot">Бот</button>
+                  <button type="button" class="seg" data-log="deploy">Деплой</button>
+                  <button type="button" class="seg" data-log="panel">Панель</button>
+                </div>
+              </div>
+              <div class="head-group">
+                <span id="mini-log-meta" class="muted small mono"></span>
+                <button type="button" class="btn btn-sm" data-goto="logs">Открыть все</button>
+              </div>
+            </div>
+            <div id="log-preview" class="log-box log-preview" aria-live="off">Загрузка логов...</div>
+          </section>
+        </section>
+
+        <!-- УЛУЧШЕННЫЕ ЛОГИ -->
+        <section id="tab-logs" class="tab-panel">
+          <section class="card logs-full-card">
+            <div class="logs-toolbar">
+              <div class="logs-toolbar-row">
                 <div class="seg-group" role="group" aria-label="Источник логов">
                   <button type="button" class="seg active" data-log="bot">Бот</button>
                   <button type="button" class="seg" data-log="deploy">Автодеплой</button>
                   <button type="button" class="seg" data-log="panel">Панель</button>
                 </div>
-                <div class="logs-actions">
-                  <label class="toggle-inline">
-                    <input type="checkbox" id="log-auto" checked>
-                    <span>Авто</span>
-                  </label>
-                  <button type="button" class="btn btn-sm" id="btn-copy-logs">Копировать</button>
+
+                <div class="seg-group" role="group" aria-label="Уровень">
+                  <button type="button" class="seg active" data-level="all">Все</button>
+                  <button type="button" class="seg" data-level="err">Ошибки</button>
+                  <button type="button" class="seg" data-level="warn">Предупр.</button>
                 </div>
+
+                <select id="log-lines" class="select-sm" aria-label="Количество строк">
+                  <option value="150">150 строк</option>
+                  <option value="300" selected>300 строк</option>
+                  <option value="500">500 строк</option>
+                  <option value="1000">1000 строк</option>
+                </select>
               </div>
-              <pre id="log-output" class="console-well">Загрузка логов...</pre>
-            </section>
-          </div>
-        </div>
-      </section>
 
-      <!-- НАСТРОЙКИ (.env) -->
-      <section id="tab-settings" class="tab-panel">
-        <section class="plate plate-narrow">
-          <h2>Настройки окружения (.env)</h2>
-          <p class="muted desc">Секретные поля можно оставить пустыми, чтобы сохранить текущее значение. При смене токена или <code>ADMIN_ID</code> бот перезапустится автоматически.</p>
-          <form id="env-form" autocomplete="off">
-            <div class="form-row">
-              <label for="env-token" class="field-label">Токен бота (BOT_TOKEN)</label>
-              <input id="env-token" type="password" placeholder="Вставь новый токен от @BotFather">
-              <span class="field-hint" id="hint-token">Не задан</span>
+              <div class="logs-toolbar-row">
+                <div class="search-wrap">
+                  <input id="log-search" type="search" placeholder="Фильтр по тексту..." autocomplete="off">
+                  <button id="log-search-clear" type="button" class="icon-btn hidden" aria-label="Очистить поиск">×</button>
+                </div>
+
+                <label class="toggle-inline">
+                  <input type="checkbox" id="log-auto" checked>
+                  <span>Авто</span>
+                </label>
+
+                <button type="button" class="btn btn-sm" id="btn-copy-logs">Копировать</button>
+                <button type="button" class="btn btn-sm" id="btn-dl-logs">Скачать</button>
+              </div>
             </div>
 
-            <div class="form-row">
-              <label for="env-admin" class="field-label">Telegram ID администратора (ADMIN_ID)</label>
-              <input id="env-admin" type="number" inputmode="numeric" placeholder="Например 7877332060">
-              <span class="field-hint">Доступ к /admin, рассылке и управлению сервером из Telegram.</span>
+            <div class="logs-statusbar">
+              <span id="log-stats" class="muted mono small">--</span>
+              <button type="button" id="btn-scroll-bottom" class="link-btn hidden">↓ В конец</button>
             </div>
 
-            <div class="form-row">
-              <label for="env-pin" class="field-label">PIN-код веб-панели (PANEL_PIN)</label>
-              <input id="env-pin" type="password" inputmode="numeric" placeholder="Новый PIN (пусто — не менять)">
-              <span class="field-hint" id="hint-pin">Не задан</span>
-            </div>
-
-            <div class="form-row">
-              <label for="env-port" class="field-label">Порт веб-панели (PANEL_PORT)</label>
-              <input id="env-port" type="number" inputmode="numeric" min="1" max="65535" placeholder="8080">
-              <span class="field-hint">После изменения порта нажми «Перезапустить панель» ниже.</span>
-            </div>
-
-            <div class="form-actions">
-              <button type="submit" class="btn btn-primary">Сохранить настройки</button>
-              <button type="button" class="btn" data-action="restart_panel">Перезапустить панель</button>
-            </div>
-          </form>
+            <div id="log-output" class="log-box log-full" aria-live="off">Загрузка логов...</div>
+          </section>
         </section>
-      </section>
 
-      <!-- ВАЙТЛИСТ -->
-      <section id="tab-whitelist" class="tab-panel">
-        <section class="plate plate-narrow">
-          <div class="wl-head">
-            <div>
-              <h2>Вайтлист пользователей</h2>
-              <p class="muted desc">Когда включён, ботом могут пользоваться только админ и ID из списка ниже.</p>
+        <!-- ВАЙТЛИСТ -->
+        <section id="tab-whitelist" class="tab-panel">
+          <section class="card card-narrow">
+            <div class="card-head">
+              <div>
+                <h2>Вайтлист пользователей</h2>
+                <p class="muted desc">Когда включён, ботом могут пользоваться только админ и ID из списка.</p>
+              </div>
+              <button type="button" class="btn" id="btn-wl-toggle">Загрузка</button>
             </div>
-            <button type="button" class="btn" id="btn-wl-toggle">Загрузка</button>
-          </div>
 
-          <form id="wl-add-form" class="wl-form">
-            <input id="wl-uid" type="number" inputmode="numeric" placeholder="Telegram ID" required>
-            <input id="wl-note" type="text" maxlength="64" placeholder="Заметка (необязательно)">
-            <button type="submit" class="btn btn-primary">Добавить</button>
-          </form>
+            <form id="wl-add-form" class="wl-form">
+              <input id="wl-uid" type="number" inputmode="numeric" placeholder="Telegram ID" required>
+              <input id="wl-note" type="text" maxlength="64" placeholder="Заметка (необязательно)">
+              <button type="submit" class="btn btn-primary">Добавить</button>
+            </form>
 
-          <div id="wl-list" class="wl-list">
-            <div class="empty-state">Список пуст.</div>
-          </div>
+            <div id="wl-list" class="wl-list">
+              <div class="empty-state">Список пуст.</div>
+            </div>
+          </section>
         </section>
-      </section>
 
-      <!-- ТЕРМИНАЛ -->
-      <section id="tab-terminal" class="tab-panel">
-        <section class="plate">
-          <h2>Быстрый терминал (~/bot)</h2>
-          <p class="muted desc">Выполняет короткие shell-команды на телефоне с таймаутом 15 секунд.</p>
-          <div class="chip-row presets">
-            <button type="button" class="copy-chip" data-cmd="df -h">df -h</button>
-            <button type="button" class="copy-chip" data-cmd="free -m">free -m</button>
-            <button type="button" class="copy-chip" data-cmd="tmux ls">tmux ls</button>
-            <button type="button" class="copy-chip" data-cmd="git log -5 --oneline">git log -5 --oneline</button>
-            <button type="button" class="copy-chip" data-cmd="python -m yt_dlp --version">yt-dlp --version</button>
-            <button type="button" class="copy-chip" data-cmd="ps -ef | grep python">ps python</button>
-          </div>
-          <form id="exec-form" class="exec-form">
-            <input id="exec-input" class="mono" type="text" placeholder="Введи команду, например ls -la" required>
-            <button type="submit" class="btn btn-primary">Выполнить</button>
-          </form>
-          <pre id="exec-output" class="console-well exec-well">Готов к выполнению команд.</pre>
+        <!-- НАСТРОЙКИ -->
+        <section id="tab-settings" class="tab-panel">
+          <section class="card card-narrow">
+            <h2>Настройки окружения (.env)</h2>
+            <p class="muted desc">Секретные поля можно оставить пустыми, чтобы не менять. При смене <code>BOT_TOKEN</code> или <code>ADMIN_ID</code> бот перезапустится сам.</p>
+            <form id="env-form" autocomplete="off">
+              <div class="form-row">
+                <label for="env-token" class="field-label">Токен бота (BOT_TOKEN)</label>
+                <div class="input-with-btn">
+                  <input id="env-token" type="password" placeholder="Вставь новый токен от @BotFather">
+                  <button type="button" class="icon-btn eye-btn" data-toggle-pass="env-token" aria-label="Показать токен">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
+                  </button>
+                </div>
+                <span class="field-hint" id="hint-token">Не задан</span>
+              </div>
+
+              <div class="form-row">
+                <label for="env-admin" class="field-label">Telegram ID администратора (ADMIN_ID)</label>
+                <input id="env-admin" type="number" inputmode="numeric" placeholder="Например 7877332060">
+                <span class="field-hint">Доступ к /admin, рассылке и управлению сервером.</span>
+              </div>
+
+              <div class="form-row">
+                <label for="env-pin" class="field-label">PIN-код веб-панели (PANEL_PIN)</label>
+                <div class="input-with-btn">
+                  <input id="env-pin" type="password" inputmode="numeric" placeholder="Новый PIN (пусто — не менять)">
+                  <button type="button" class="icon-btn eye-btn" data-toggle-pass="env-pin" aria-label="Показать PIN">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
+                  </button>
+                </div>
+                <span class="field-hint" id="hint-pin">Не задан</span>
+              </div>
+
+              <div class="form-row">
+                <label for="env-port" class="field-label">Порт веб-панели (PANEL_PORT)</label>
+                <input id="env-port" type="number" inputmode="numeric" min="1" max="65535" placeholder="8080">
+                <span class="field-hint">После смены порта перезапусти панель.</span>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">Сохранить</button>
+                <button type="button" class="btn" data-action="restart_panel">Перезапустить панель</button>
+              </div>
+            </form>
+          </section>
         </section>
-      </section>
-    </main>
+
+        <!-- ТЕРМИНАЛ -->
+        <section id="tab-terminal" class="tab-panel">
+          <section class="card">
+            <h2>Быстрый терминал (~/bot)</h2>
+            <p class="muted desc">Короткие shell-команды с таймаутом 15 секунд.</p>
+            <div class="chip-row presets">
+              <button type="button" class="copy-chip" data-cmd="df -h">df -h</button>
+              <button type="button" class="copy-chip" data-cmd="free -m">free -m</button>
+              <button type="button" class="copy-chip" data-cmd="tmux ls">tmux ls</button>
+              <button type="button" class="copy-chip" data-cmd="git log -5 --oneline">git log -5</button>
+              <button type="button" class="copy-chip" data-cmd="python -m yt_dlp --version">yt-dlp --version</button>
+              <button type="button" class="copy-chip" data-cmd="ps -ef | grep python">ps python</button>
+            </div>
+            <form id="exec-form" class="exec-form">
+              <input id="exec-input" class="mono" type="text" placeholder="Введи команду, например ls -la" required>
+              <button type="submit" class="btn btn-primary">Выполнить</button>
+            </form>
+            <pre id="exec-output" class="log-box exec-well">Готов к выполнению команд.</pre>
+          </section>
+        </section>
+      </main>
+    </div>
+
+    <!-- Нижняя навигация (мобильные) -->
+    <nav class="bottom-nav" aria-label="Мобильная навигация">
+      <button type="button" class="bnav-item active" data-tab="overview">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>Обзор</span>
+      </button>
+      <button type="button" class="bnav-item" data-tab="logs">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg>
+        <span>Логи</span>
+      </button>
+      <button type="button" class="bnav-item" data-tab="whitelist">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span>Доступ</span>
+      </button>
+      <button type="button" class="bnav-item" data-tab="settings">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>.env</span>
+      </button>
+      <button type="button" class="bnav-item" data-tab="terminal">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 17l6-6-6-6M12 19h8"/></svg>
+        <span>Shell</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Командная палитра (Ctrl+K) -->
+  <div id="palette-backdrop" class="palette-backdrop hidden" role="dialog" aria-modal="true" aria-label="Быстрые команды">
+    <div class="palette">
+      <input id="palette-input" type="text" placeholder="Поиск раздела или команды..." autocomplete="off">
+      <div id="palette-list" class="palette-list"></div>
+    </div>
   </div>
 
   <script src="/app.js"></script>

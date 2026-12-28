@@ -1,6 +1,7 @@
 """Zero-dependency telemetry and control layer for Termux (Redmi 9A) server."""
 
 import getpass
+import hashlib
 import json
 import os
 import platform
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent
@@ -28,10 +30,45 @@ EDITABLE_ENV_KEYS = ("BOT_TOKEN", "ADMIN_ID", "PANEL_PORT", "PANEL_PIN")
 SECRET_ENV_KEYS = ("BOT_TOKEN", "PANEL_PIN")
 
 _DB_WRITE_LOCK = threading.Lock()
-
+_CACHE_LOCK = threading.Lock()
+_TTL_CACHE = {}  # key -> (expires_at, value)
+_DB_STATS_CACHE = {"sig": None, "data": None, "ts": 0.0}
+_HISTORY_LOCK = threading.Lock()
+_HISTORY = deque(maxlen=60)
+_HISTORY_MIN_INTERVAL = 10.0
+_LAST_HISTORY_TS = 0.0
 
 _TERMUX_API_BACKOFF = {}  # cmd -> monotonic timestamp until skip
 _TERMUX_API_BACKOFF_SEC = 300
+_SYSFS_BATTERY_UNAVAILABLE = False
+
+
+def _cache_get(key: str):
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        entry = _TTL_CACHE.get(key)
+        if entry and entry[0] > now:
+            return True, entry[1]
+    return False, None
+
+
+def _cache_set(key: str, value, ttl: float):
+    with _CACHE_LOCK:
+        _TTL_CACHE[key] = (time.monotonic() + ttl, value)
+
+
+def invalidate_caches(*keys: str):
+    with _CACHE_LOCK:
+        if not keys:
+            _TTL_CACHE.clear()
+            _DB_STATS_CACHE["sig"] = None
+            _DB_STATS_CACHE["data"] = None
+            return
+        for k in keys:
+            _TTL_CACHE.pop(k, None)
+            if k == "db":
+                _DB_STATS_CACHE["sig"] = None
+                _DB_STATS_CACHE["data"] = None
 
 
 def _run_cmd(args, timeout: int = 5, cwd=None):
@@ -211,13 +248,50 @@ def write_env_updates(updates: dict) -> dict:
     }
 
 
-def get_battery_info() -> dict:
+def get_battery_info(force: bool = False) -> dict:
+    global _SYSFS_BATTERY_UNAVAILABLE
+    if not force:
+        hit, val = _cache_get("battery")
+        if hit:
+            return val
+
+    if not _SYSFS_BATTERY_UNAVAILABLE:
+        base = Path("/sys/class/power_supply/battery")
+        if _safe_exists(base):
+            cap = _read_text(base / "capacity")
+            if cap:
+                status = _read_text(base / "status") or "UNKNOWN"
+                temp_raw = _read_text(base / "temp")
+                try:
+                    pct = int(cap)
+                except ValueError:
+                    pct = None
+                temp = None
+                if temp_raw:
+                    try:
+                        t_val = float(temp_raw)
+                        temp = round(t_val / 10.0, 1) if abs(t_val) > 100 else round(t_val, 1)
+                    except ValueError:
+                        temp = None
+                info = {
+                    "available": True,
+                    "percentage": pct,
+                    "status": status.upper(),
+                    "temperature": temp,
+                    "plugged": "",
+                    "health": "",
+                    "source": "sysfs",
+                }
+                _cache_set("battery", info, 10.0)
+                return info
+        _SYSFS_BATTERY_UNAVAILABLE = True
+
     rc, out, _ = _run_cmd(["termux-battery-status"], timeout=2)
     if rc == 0 and out:
         try:
             data = json.loads(out)
             temp = data.get("temperature")
-            return {
+            info = {
                 "available": True,
                 "percentage": data.get("percentage"),
                 "status": data.get("status", "UNKNOWN"),
@@ -226,37 +300,14 @@ def get_battery_info() -> dict:
                 "health": data.get("health", ""),
                 "source": "termux-api",
             }
+            _cache_set("battery", info, 25.0)
+            return info
         except (ValueError, TypeError):
             pass
 
-    base = Path("/sys/class/power_supply/battery")
-    if _safe_exists(base):
-        cap = _read_text(base / "capacity")
-        status = _read_text(base / "status") or "UNKNOWN"
-        temp_raw = _read_text(base / "temp")
-        if cap:
-            try:
-                pct = int(cap)
-            except ValueError:
-                pct = None
-            temp = None
-            if temp_raw:
-                try:
-                    t_val = float(temp_raw)
-                    temp = round(t_val / 10.0, 1) if abs(t_val) > 100 else round(t_val, 1)
-                except ValueError:
-                    temp = None
-            return {
-                "available": True,
-                "percentage": pct,
-                "status": status.upper(),
-                "temperature": temp,
-                "plugged": "",
-                "health": "",
-                "source": "sysfs",
-            }
-
-    return {"available": False}
+    info = {"available": False}
+    _cache_set("battery", info, 60.0)
+    return info
 
 
 def get_memory_info() -> dict:
@@ -333,20 +384,25 @@ def get_uptime_and_load() -> dict:
 
 
 def _detect_local_ip() -> str:
+    hit, val = _cache_get("local_ip")
+    if hit:
+        return val
+    ip = "127.0.0.1"
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.connect(("8.8.8.8", 80))
-        ip = sock.getsockname()[0]
-        if ip:
-            return ip
+        cand = sock.getsockname()[0]
+        if cand:
+            ip = cand
     except OSError:
-        pass
+        try:
+            ip = socket.gethostbyname(socket.gethostname())
+        except OSError:
+            ip = "127.0.0.1"
     finally:
         sock.close()
-    try:
-        return socket.gethostbyname(socket.gethostname())
-    except OSError:
-        return "127.0.0.1"
+    _cache_set("local_ip", ip, 60.0)
+    return ip
 
 
 def get_network_info(panel_port: int = 8080) -> dict:
@@ -355,24 +411,27 @@ def get_network_info(panel_port: int = 8080) -> dict:
         user = os.environ.get("USER") or getpass.getuser()
     except Exception:
         user = "termux"
-    wifi = None
-    rc, out, _ = _run_cmd(["termux-wifi-connectioninfo"], timeout=1.5)
-    if rc == 0 and out:
-        try:
-            data = json.loads(out)
-            if isinstance(data, dict) and data.get("supplicant_state") not in (None, "DISCONNECTED"):
-                ssid = data.get("ssid", "")
-                if isinstance(ssid, str):
-                    ssid = ssid.strip('"')
-                if ssid == "<unknown ssid>":
-                    ssid = ""
-                wifi = {
-                    "ssid": ssid,
-                    "rssi": data.get("rssi"),
-                    "link_speed_mbps": data.get("link_speed_mbps"),
-                }
-        except (ValueError, TypeError):
-            pass
+    hit, wifi = _cache_get("wifi")
+    if not hit:
+        wifi = None
+        rc, out, _ = _run_cmd(["termux-wifi-connectioninfo"], timeout=1.5)
+        if rc == 0 and out:
+            try:
+                data = json.loads(out)
+                if isinstance(data, dict) and data.get("supplicant_state") not in (None, "DISCONNECTED"):
+                    ssid = data.get("ssid", "")
+                    if isinstance(ssid, str):
+                        ssid = ssid.strip('"')
+                    if ssid == "<unknown ssid>":
+                        ssid = ""
+                    wifi = {
+                        "ssid": ssid,
+                        "rssi": data.get("rssi"),
+                        "link_speed_mbps": data.get("link_speed_mbps"),
+                    }
+            except (ValueError, TypeError):
+                pass
+        _cache_set("wifi", wifi, 30.0)
     return {
         "ip": ip,
         "panel_url": f"http://{ip}:{panel_port}",
@@ -382,42 +441,83 @@ def get_network_info(panel_port: int = 8080) -> dict:
 
 
 def get_device_info() -> dict:
+    hit, val = _cache_get("device")
+    if hit:
+        return val
     rc_m, model, _ = _run_cmd(["getprop", "ro.product.model"], timeout=2)
     rc_v, android_ver, _ = _run_cmd(["getprop", "ro.build.version.release"], timeout=2)
     if rc_m == 0 and model:
-        return {
+        val = {
             "model": model,
             "os": f"Android {android_ver}" if (rc_v == 0 and android_ver) else "Android",
             "is_android": True,
         }
-    return {
-        "model": platform.node() or "Server",
-        "os": f"{platform.system()} {platform.release()}",
-        "is_android": False,
-    }
+    else:
+        val = {
+            "model": platform.node() or "Server",
+            "os": f"{platform.system()} {platform.release()}",
+            "is_android": False,
+        }
+    _cache_set("device", val, 86400.0)
+    return val
 
 
-def get_git_info() -> dict:
-    _, commit, _ = _run_cmd(["git", "rev-parse", "--short", "HEAD"], timeout=3, cwd=REPO_DIR)
-    _, subject, _ = _run_cmd(["git", "log", "-1", "--pretty=%s"], timeout=3, cwd=REPO_DIR)
-    _, date_iso, _ = _run_cmd(["git", "log", "-1", "--pretty=%ci"], timeout=3, cwd=REPO_DIR)
-    _, branch, _ = _run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], timeout=3, cwd=REPO_DIR)
+def _read_git_branch() -> str:
+    head = _read_text(REPO_DIR / ".git" / "HEAD")
+    if head.startswith("ref: refs/heads/"):
+        return head[len("ref: refs/heads/"):].strip()
+    return "main"
+
+
+def get_git_info(force: bool = False) -> dict:
+    if not force:
+        hit, val = _cache_get("git")
+        if hit:
+            running_raw = _read_text(RUN_COMMIT_FILE)
+            running_short = running_raw[:7] if running_raw else ""
+            if running_short != val.get("running_commit"):
+                val = dict(val)
+                val["running_commit"] = running_short
+                commit = val.get("commit", "")
+                val["up_to_sync"] = bool(commit and running_short and commit.startswith(running_short[:7])) or bool(
+                    commit and running_short and running_short.startswith(commit[:7])
+                )
+            return val
+
+    _, out, _ = _run_cmd(
+        ["git", "log", "-1", "--pretty=%h%x1f%s%x1f%ci"],
+        timeout=3,
+        cwd=REPO_DIR,
+    )
+    parts = out.split("\x1f") if out else []
+    commit = parts[0].strip() if len(parts) >= 1 and parts[0].strip() else "unknown"
+    subject = parts[1].strip() if len(parts) >= 2 else ""
+    date_iso = parts[2].strip() if len(parts) >= 3 else ""
+    branch = _read_git_branch()
     running_raw = _read_text(RUN_COMMIT_FILE)
     running_short = running_raw[:7] if running_raw else ""
-    return {
-        "commit": commit or "unknown",
-        "subject": subject or "",
-        "date": date_iso or "",
-        "branch": branch or "main",
+    info = {
+        "commit": commit,
+        "subject": subject,
+        "date": date_iso,
+        "branch": branch,
         "running_commit": running_short,
         "up_to_sync": bool(commit and running_short and commit.startswith(running_short[:7]))
         or bool(commit and running_short and running_short.startswith(commit[:7])),
     }
+    _cache_set("git", info, 30.0)
+    return info
+
+
+def _tmux_sessions() -> set:
+    rc, out, _ = _run_cmd(["tmux", "list-sessions", "-F", "#S"], timeout=2)
+    if rc != 0 or not out:
+        return set()
+    return {line.strip() for line in out.splitlines() if line.strip()}
 
 
 def _tmux_has(session: str) -> bool:
-    rc, _, _ = _run_cmd(["tmux", "has-session", "-t", session], timeout=2)
-    return rc == 0
+    return session in _tmux_sessions()
 
 
 def _pgrep_exact(name: str) -> bool:
@@ -425,17 +525,24 @@ def _pgrep_exact(name: str) -> bool:
     return rc == 0
 
 
-def get_services_status() -> dict:
+def get_services_status(force: bool = False) -> dict:
+    if not force:
+        hit, val = _cache_get("services")
+        if hit:
+            return val
     env = read_env_file()
     token = env.get("BOT_TOKEN") or os.environ.get("BOT_TOKEN", "")
-    return {
-        "bot": _tmux_has("bot"),
-        "deploy": _tmux_has("deploy"),
-        "panel": _tmux_has("panel"),
+    sessions = _tmux_sessions()
+    val = {
+        "bot": "bot" in sessions,
+        "deploy": "deploy" in sessions,
+        "panel": "panel" in sessions,
         "sshd": _pgrep_exact("sshd"),
         "bot_paused": BOT_PAUSED_FILE.exists(),
         "bot_token_configured": bool(token.strip()),
     }
+    _cache_set("services", val, 3.0)
+    return val
 
 
 def _get_db_size_bytes() -> int:
@@ -494,10 +601,32 @@ def _ensure_db_tables(conn: sqlite3.Connection):
     )
 
 
-def get_bot_db_stats() -> dict:
+def _db_signature():
+    parts = []
+    for suffix in ("", "-wal"):
+        p = Path(f"{DB_PATH}{suffix}")
+        try:
+            st = p.stat()
+            parts.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            parts.append(None)
+    return tuple(parts)
+
+
+def get_bot_db_stats(include_whitelist: bool = False, force: bool = False) -> dict:
+    db_exists = DB_PATH.exists()
+    sig = _db_signature() if db_exists else None
+    now = time.monotonic()
+
+    if not force and not include_whitelist:
+        with _CACHE_LOCK:
+            cached = _DB_STATS_CACHE["data"]
+            if cached is not None and _DB_STATS_CACHE["sig"] == sig and (now - _DB_STATS_CACHE["ts"]) < 15.0:
+                return cached
+
     base = {
-        "db_exists": DB_PATH.exists(),
-        "db_size": _get_db_size_bytes(),
+        "db_exists": db_exists,
+        "db_size": _get_db_size_bytes() if db_exists else 0,
         "total_cached": 0,
         "counts": {},
         "total_users": 0,
@@ -508,9 +637,15 @@ def get_bot_db_stats() -> dict:
         "downloads_err": 0,
         "clips_ok": 0,
         "lyrics_requests": 0,
-        "whitelist": [],
     }
-    if not DB_PATH.exists():
+    if include_whitelist:
+        base["whitelist"] = []
+    if not db_exists:
+        if not include_whitelist:
+            with _CACHE_LOCK:
+                _DB_STATS_CACHE["sig"] = sig
+                _DB_STATS_CACHE["data"] = base
+                _DB_STATS_CACHE["ts"] = now
         return base
 
     try:
@@ -537,31 +672,38 @@ def get_bot_db_stats() -> dict:
                         base[k] = 0
             if "whitelist" in tables:
                 base["whitelist_count"] = conn.execute("SELECT COUNT(*) FROM whitelist").fetchone()[0]
-                if "users" in tables:
-                    wl_rows = conn.execute(
-                        """
-                        SELECT w.user_id, w.note, w.added_at, u.username, u.first_name
-                        FROM whitelist w
-                        LEFT JOIN users u ON u.user_id = w.user_id
-                        ORDER BY w.added_at DESC
-                        """
-                    ).fetchall()
-                else:
-                    wl_rows = conn.execute(
-                        "SELECT user_id, note, added_at, '', '' FROM whitelist ORDER BY added_at DESC"
-                    ).fetchall()
-                base["whitelist"] = [
-                    {
-                        "user_id": r[0],
-                        "note": r[1] or "",
-                        "added_at": r[2],
-                        "username": r[3] or "",
-                        "first_name": r[4] or "",
-                    }
-                    for r in wl_rows
-                ]
+                if include_whitelist:
+                    if "users" in tables:
+                        wl_rows = conn.execute(
+                            """
+                            SELECT w.user_id, w.note, w.added_at, u.username, u.first_name
+                            FROM whitelist w
+                            LEFT JOIN users u ON u.user_id = w.user_id
+                            ORDER BY w.added_at DESC
+                            """
+                        ).fetchall()
+                    else:
+                        wl_rows = conn.execute(
+                            "SELECT user_id, note, added_at, '', '' FROM whitelist ORDER BY added_at DESC"
+                        ).fetchall()
+                    base["whitelist"] = [
+                        {
+                            "user_id": r[0],
+                            "note": r[1] or "",
+                            "added_at": r[2],
+                            "username": r[3] or "",
+                            "first_name": r[4] or "",
+                        }
+                        for r in wl_rows
+                    ]
     except sqlite3.Error:
         pass
+
+    if not include_whitelist:
+        with _CACHE_LOCK:
+            _DB_STATS_CACHE["sig"] = sig
+            _DB_STATS_CACHE["data"] = base
+            _DB_STATS_CACHE["ts"] = now
     return base
 
 
@@ -608,7 +750,9 @@ def manage_whitelist(action: str, user_id=None, note: str = "") -> dict:
         except (ValueError, sqlite3.Error) as e:
             return {"ok": False, "error": f"Ошибка базы данных: {e}"}
 
-    st = get_bot_db_stats()
+    if action != "list":
+        invalidate_caches("db")
+    st = get_bot_db_stats(include_whitelist=True, force=True)
     return {
         "ok": True,
         "message": msg,
@@ -617,55 +761,140 @@ def manage_whitelist(action: str, user_id=None, note: str = "") -> dict:
     }
 
 
-def get_full_status(panel_port: int = 8080) -> dict:
+def record_history_sample(mem: dict = None, bat: dict = None, force: bool = False):
+    global _LAST_HISTORY_TS
+    now_mono = time.monotonic()
+    with _HISTORY_LOCK:
+        if not force and (now_mono - _LAST_HISTORY_TS) < _HISTORY_MIN_INTERVAL and _HISTORY:
+            return
+    if mem is None:
+        mem = get_memory_info()
+    if bat is None:
+        bat = get_battery_info()
+
+    sample = (
+        int(time.time()),
+        round(float(mem.get("percent", 0.0)), 1) if mem.get("available") else None,
+        int(bat["percentage"]) if bat.get("available") and bat.get("percentage") is not None else None,
+        round(float(bat["temperature"]), 1) if bat.get("available") and bat.get("temperature") is not None else None,
+    )
+    with _HISTORY_LOCK:
+        _HISTORY.append(sample)
+        _LAST_HISTORY_TS = now_mono
+
+
+def get_history() -> dict:
+    with _HISTORY_LOCK:
+        items = list(_HISTORY)
     return {
-        "timestamp": int(time.time()),
-        "device": get_device_info(),
-        "battery": get_battery_info(),
-        "memory": get_memory_info(),
-        "disk": get_disk_info(),
-        "system": get_uptime_and_load(),
-        "network": get_network_info(panel_port),
-        "git": get_git_info(),
-        "services": get_services_status(),
-        "bot": get_bot_db_stats(),
+        "ts": [x[0] for x in items],
+        "ram": [x[1] for x in items],
+        "bat": [x[2] for x in items],
+        "temp": [x[3] for x in items],
     }
 
 
-def _tail_file(path: Path, lines: int) -> str:
+def get_full_status(panel_port: int = 8080, include_history: bool = True, force: bool = False) -> dict:
+    if force:
+        invalidate_caches("battery", "git", "services", "wifi", "db")
+    mem = get_memory_info()
+    bat = get_battery_info(force=force)
+    record_history_sample(mem=mem, bat=bat)
+    payload = {
+        "timestamp": int(time.time()),
+        "device": get_device_info(),
+        "battery": bat,
+        "memory": mem,
+        "disk": get_disk_info(),
+        "system": get_uptime_and_load(),
+        "network": get_network_info(panel_port),
+        "git": get_git_info(force=force),
+        "services": get_services_status(force=force),
+        "bot": get_bot_db_stats(include_whitelist=False, force=force),
+    }
+    if include_history:
+        payload["history"] = get_history()
+    return payload
+
+
+def _tail_file(path: Path, lines: int) -> tuple:
+    """Return (text, file_size_bytes) reading only the tail of the file."""
     if not path.exists():
-        return ""
+        return "", 0
     try:
-        content = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        return "\n".join(content[-lines:])
+        file_size = path.stat().st_size
+        if file_size == 0:
+            return "", 0
+        chunk_size = 65536
+        data = bytearray()
+        with path.open("rb") as f:
+            pos = file_size
+            nl_count = 0
+            while pos > 0 and nl_count <= lines:
+                read_len = min(chunk_size, pos)
+                pos -= read_len
+                f.seek(pos)
+                chunk = f.read(read_len)
+                data[:0] = chunk
+                nl_count += chunk.count(b"\n")
+                if len(data) >= 512 * 1024:
+                    break
+        decoded = data.decode("utf-8", errors="replace").splitlines()
+        return "\n".join(decoded[-lines:]), file_size
     except OSError:
-        return ""
+        return "", 0
 
 
-def get_logs(source: str = "bot", lines: int = 120) -> dict:
-    lines = max(10, min(500, int(lines)))
+def _log_sig(text: str) -> str:
+    return hashlib.blake2b(text.encode("utf-8", errors="replace"), digest_size=6).hexdigest()
+
+
+def get_logs(source: str = "bot", lines: int = 200, since_sig: str = "") -> dict:
+    lines = max(10, min(1000, int(lines)))
     src = (source or "bot").lower()
+    size_bytes = 0
     if src == "bot":
         rc, out, _ = _run_cmd(["tmux", "capture-pane", "-pt", "bot", "-S", f"-{lines}"], timeout=3)
         if rc == 0:
-            trimmed = "\n".join(out.splitlines()[-lines:]).rstrip()
-            return {"ok": True, "source": "bot", "text": trimmed or "Сессия bot запущена, вывод пока пуст."}
-        fallback = _tail_file(BOT_LOG, lines)
-        if fallback:
-            return {"ok": True, "source": "bot", "text": fallback}
-        if BOT_PAUSED_FILE.exists():
-            return {"ok": True, "source": "bot", "text": "Бот остановлен вручную (нажми «Запустить» в панели)."}
-        return {"ok": True, "source": "bot", "text": "tmux-сессия bot не найдена."}
+            text = "\n".join(out.splitlines()[-lines:]).rstrip() or "Сессия bot запущена, вывод пока пуст."
+            size_bytes = len(text.encode("utf-8", errors="replace"))
+        else:
+            fallback, size_bytes = _tail_file(BOT_LOG, lines)
+            if fallback:
+                text = fallback
+            elif BOT_PAUSED_FILE.exists():
+                text = "Бот остановлен вручную (нажми «Запустить» в панели)."
+            else:
+                text = "tmux-сессия bot не найдена."
+    elif src == "deploy":
+        text, size_bytes = _tail_file(DEPLOY_LOG, lines)
+        text = text or "Лог автодеплоя пока пуст."
+    elif src == "panel":
+        text, size_bytes = _tail_file(PANEL_LOG, lines)
+        text = text or "Лог веб-панели пока пуст."
+    else:
+        return {"ok": False, "source": src, "text": f"Неизвестный источник логов: {src}", "sig": ""}
 
+    sig = _log_sig(text)
+    if since_sig and since_sig == sig:
+        return {"ok": True, "source": src, "unchanged": True, "sig": sig, "size_bytes": size_bytes}
+    return {
+        "ok": True,
+        "source": src,
+        "text": text,
+        "sig": sig,
+        "line_count": len(text.splitlines()) if text else 0,
+        "size_bytes": size_bytes,
+    }
+
+
+def get_log_file_path(source: str) -> Path:
+    src = (source or "bot").lower()
     if src == "deploy":
-        text = _tail_file(DEPLOY_LOG, lines)
-        return {"ok": True, "source": "deploy", "text": text or "Лог автодеплоя пока пуст."}
-
+        return DEPLOY_LOG
     if src == "panel":
-        text = _tail_file(PANEL_LOG, lines)
-        return {"ok": True, "source": "panel", "text": text or "Лог веб-панели пока пуст."}
-
-    return {"ok": False, "source": src, "text": f"Неизвестный источник логов: {src}"}
+        return PANEL_LOG
+    return BOT_LOG
 
 
 def _spawn_detached_sh(script: str):
@@ -775,9 +1004,11 @@ def run_server_action(action: str, detached: bool = False) -> dict:
                 BOT_PAUSED_FILE.unlink()
             except OSError:
                 pass
+        invalidate_caches("services")
         if _tmux_has("bot"):
             return {"ok": True, "message": "Бот уже запущен"}
         rc, _, err = _run_cmd(["tmux", "new", "-d", "-s", "bot", f"sh {repo_q}/run.sh"], timeout=6)
+        invalidate_caches("services")
         if rc == 0:
             return {"ok": True, "message": "Бот запущен"}
         return {"ok": False, "error": err or "Не удалось запустить tmux-сессию bot"}
@@ -788,6 +1019,7 @@ def run_server_action(action: str, detached: bool = False) -> dict:
         except OSError:
             pass
         _run_cmd(["sh", "-c", "tmux kill-session -t bot 2>/dev/null; pkill -f 'python.*bot\\.py' 2>/dev/null"], timeout=6)
+        invalidate_caches("services")
         return {"ok": True, "message": "Бот остановлен (автозапуск на паузе до следующего запуска)"}
 
     if act == "restart_bot":
@@ -796,10 +1028,12 @@ def run_server_action(action: str, detached: bool = False) -> dict:
                 BOT_PAUSED_FILE.unlink()
             except OSError:
                 pass
+        invalidate_caches("services")
         if detached:
             _restart_bot_detached()
             return {"ok": True, "message": "Бот перезапускается (2-3 сек)"}
         rc, _, err = _restart_bot_sync()
+        invalidate_caches("services")
         if rc == 0:
             return {"ok": True, "message": "Бот перезапущен"}
         return {"ok": False, "error": err or "Не удалось перезапустить бота"}
@@ -815,12 +1049,14 @@ def run_server_action(action: str, detached: bool = False) -> dict:
             f"tmux new -d -s deploy 'sh {repo_q}/autodeploy.sh'"
         )
         rc, _, err = _run_cmd(["sh", "-c", script], timeout=8)
+        invalidate_caches("services")
         if rc == 0:
             return {"ok": True, "message": "Автодеплой перезапущен"}
         return {"ok": False, "error": err or "Не удалось перезапустить autodeploy"}
 
     if act == "start_sshd":
         rc, _, err = _run_cmd(["sshd"], timeout=5)
+        invalidate_caches("services")
         if rc == 0:
             return {"ok": True, "message": "SSH-сервер запущен (порт 8022)"}
         if _pgrep_exact("sshd"):
@@ -836,6 +1072,7 @@ def run_server_action(action: str, detached: bool = False) -> dict:
     if act == "clear_cache":
         try:
             deleted = _clear_cache_db()
+            invalidate_caches("db")
             return {"ok": True, "message": f"Кэш очищен (удалено записей: {deleted})"}
         except sqlite3.Error as e:
             return {"ok": False, "error": f"Ошибка очистки кэша: {e}"}
@@ -870,6 +1107,7 @@ def run_server_action(action: str, detached: bool = False) -> dict:
         if rc_r != 0:
             return {"ok": False, "error": f"Ошибка git reset: {err_r}"}
 
+        invalidate_caches("git", "services")
         _chmod_scripts()
         notes = [f"Обновлено: {local_sha[:7]} -> {remote_sha[:7]}"]
         _log_deploy(f"manual update {local_sha[:7]} -> {remote_sha[:7]}")

@@ -4,8 +4,8 @@
   "description": "Управление Telegram-ботом и сервером Redmi 9A в Termux",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#ECEFF3",
-  "theme_color": "#ECEFF3",
+  "background_color": "#0D1117",
+  "theme_color": "#0D1117",
   "lang": "ru",
   "icons": [
     {

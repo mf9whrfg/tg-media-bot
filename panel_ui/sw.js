@@ -1,4 +1,4 @@
-const CACHE_NAME = "redmi9a-panel-v1";
+const CACHE_NAME = "redmi9a-panel-v2";
 const SHELL_ASSETS = [
   "/",
   "/style.css",
@@ -22,18 +22,23 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+// Stale-while-revalidate for static shell assets -> instant loads on slow Wi-Fi
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (url.pathname.startsWith("/api/") || event.request.method !== "GET") {
     return;
   }
   event.respondWith(
-    fetch(event.request)
-      .then((resp) => {
-        const clone = resp.clone();
-        caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => {});
-        return resp;
+    caches.open(CACHE_NAME).then((cache) =>
+      cache.match(event.request).then((cached) => {
+        const net = fetch(event.request)
+          .then((resp) => {
+            if (resp && resp.ok) cache.put(event.request, resp.clone()).catch(() => {});
+            return resp;
+          })
+          .catch(() => cached);
+        return cached || net;
       })
-      .catch(() => caches.match(event.request))
+    )
   );
 });
