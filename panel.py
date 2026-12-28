@@ -338,6 +338,77 @@ class PanelHandler(BaseHTTPRequestHandler):
             self._send_json(200, server_utils.manage_whitelist("list"))
             return
 
+        if path == "/api/queue":
+            if not self._require_auth():
+                return
+            self._send_json(200, server_utils.get_queue_status())
+            return
+
+        if path == "/api/cache":
+            if not self._require_auth():
+                return
+            qs = parse_qs(parsed.query)
+            q = qs.get("q", [""])[0]
+            try:
+                limit = int(qs.get("limit", ["50"])[0])
+            except ValueError:
+                limit = 50
+            self._send_json(200, server_utils.manage_cache("list", query=q, limit=limit))
+            return
+
+        if path == "/api/backup/db":
+            if not self._require_auth():
+                return
+            try:
+                data = server_utils.create_db_backup_bytes()
+            except Exception as e:
+                self._send_json(500, {"ok": False, "error": str(e)})
+                return
+            if not data:
+                self._send_json(404, {"ok": False, "error": "База cache.db не найдена"})
+                return
+            ts = time.strftime("%Y%m%d-%H%M")
+            self._send_bytes(
+                200,
+                data,
+                "application/octet-stream",
+                extra_headers={"Content-Disposition": f'attachment; filename="cache-backup-{ts}.db"'},
+            )
+            return
+
+        if path == "/api/backup/env":
+            if not self._require_auth():
+                return
+            if not server_utils.ENV_PATH.exists():
+                self._send_json(404, {"ok": False, "error": "Файл .env не найден"})
+                return
+            data = server_utils.ENV_PATH.read_bytes()
+            ts = time.strftime("%Y%m%d-%H%M")
+            self._send_bytes(
+                200,
+                data,
+                "text/plain; charset=utf-8",
+                extra_headers={"Content-Disposition": f'attachment; filename="env-backup-{ts}.txt"'},
+            )
+            return
+
+        if path == "/api/backup/full":
+            if not self._require_auth():
+                return
+            try:
+                data = server_utils.create_full_backup_tar_gz()
+            except Exception as e:
+                self._send_json(500, {"ok": False, "error": str(e)})
+                return
+            ts = time.strftime("%Y%m%d-%H%M")
+            self._send_bytes(
+                200,
+                data,
+                "application/gzip",
+                extra_headers={"Content-Disposition": f'attachment; filename="tg-media-bot-backup-{ts}.tar.gz"'},
+            )
+            return
+
         # Unknown static asset fallback inside UI_DIR (guarded against traversal)
         if not path.startswith("/api/"):
             rel = path.lstrip("/")
@@ -448,6 +519,16 @@ class PanelHandler(BaseHTTPRequestHandler):
             user_id = body.get("user_id")
             note = str(body.get("note", ""))
             res = server_utils.manage_whitelist(action, user_id=user_id, note=note)
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/cache":
+            if not self._require_auth():
+                return
+            action = str(body.get("action", "list")).strip()
+            cache_key = str(body.get("cache_key", "")).strip()
+            query = str(body.get("query", "")).strip()
+            res = server_utils.manage_cache(action, query=query, cache_key=cache_key)
             self._send_json(200 if res.get("ok") else 400, res)
             return
 

@@ -8,3 +8,5 @@ cache.db-*
 .running_commit
 .bot_paused
 cookies.txt
+queue_state.json
+queue_state.tmp

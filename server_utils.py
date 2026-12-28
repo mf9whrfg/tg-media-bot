@@ -1197,3 +1197,137 @@ def run_shell_command(cmd: str, timeout: int = 15) -> dict:
         return {"ok": False, "returncode": -1, "output": f"Превышен таймаут ({timeout} сек)"}
     except Exception as e:
         return {"ok": False, "returncode": -1, "output": f"Ошибка запуска: {e}"}
+
+
+QUEUE_STATE_PATH = REPO_DIR / "queue_state.json"
+
+
+def get_queue_status() -> dict:
+    if not QUEUE_STATE_PATH.exists():
+        return {"ok": True, "available": False, "active": None, "waiting_count": 0, "waiting": [], "updated_at": 0}
+    try:
+        data = json.loads(QUEUE_STATE_PATH.read_text(encoding="utf-8"))
+        data["ok"] = True
+        data["available"] = True
+        return data
+    except Exception as e:
+        return {"ok": False, "error": str(e), "active": None, "waiting_count": 0, "waiting": []}
+
+
+def manage_cache(action: str = "list", query: str = "", cache_key: str = "", limit: int = 50) -> dict:
+    act = (action or "list").strip().lower()
+    if act == "clear":
+        try:
+            deleted = _clear_cache_db()
+            invalidate_caches("db_stats")
+            return {"ok": True, "deleted": deleted, "message": f"Кэш очищен (удалено {deleted})"}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    if act == "delete":
+        key = (cache_key or "").strip()
+        if not key:
+            return {"ok": False, "error": "Не указан cache_key"}
+        if not DB_PATH.exists():
+            return {"ok": False, "error": "База cache.db не найдена"}
+        try:
+            with _DB_WRITE_LOCK:
+                with sqlite3.connect(str(DB_PATH), timeout=5) as conn:
+                    _ensure_db_tables(conn)
+                    cur = conn.execute("DELETE FROM file_cache WHERE cache_key = ?", (key,))
+                    conn.commit()
+            invalidate_caches("db_stats")
+            return {"ok": True, "deleted": cur.rowcount, "message": "Запись удалена"}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    # Default: list / search
+    if not DB_PATH.exists():
+        return {"ok": True, "items": [], "total": 0, "db_size": 0}
+    q = (query or "").strip()
+    lim = max(1, min(int(limit or 50), 200))
+    try:
+        with sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=5) as conn:
+            total = conn.execute("SELECT COUNT(*) FROM file_cache").fetchone()[0]
+            if q:
+                pat = f"%{q}%"
+                rows = conn.execute(
+                    """
+                    SELECT cache_key, kind, title, performer, duration, created_at
+                    FROM file_cache
+                    WHERE title LIKE ? OR performer LIKE ? OR cache_key LIKE ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (pat, pat, pat, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT cache_key, kind, title, performer, duration, created_at
+                    FROM file_cache
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (lim,),
+                ).fetchall()
+        items = [
+            {
+                "cache_key": r[0],
+                "kind": r[1],
+                "title": r[2] or "",
+                "performer": r[3] or "",
+                "duration": r[4],
+                "created_at": r[5],
+            }
+            for r in rows
+        ]
+        return {"ok": True, "items": items, "total": total, "db_size": _get_db_size_bytes()}
+    except sqlite3.OperationalError:
+        return {"ok": True, "items": [], "total": 0, "db_size": _get_db_size_bytes()}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def create_db_backup_bytes() -> bytes:
+    """Create a consistent SQLite backup snapshot in memory via a temp file."""
+    if not DB_PATH.exists():
+        return b""
+    fd, tmp_name = tempfile.mkstemp(prefix="cache_bak_", suffix=".db")
+    os.close(fd)
+    try:
+        with sqlite3.connect(str(DB_PATH), timeout=10) as src:
+            with sqlite3.connect(tmp_name) as dst:
+                src.backup(dst)
+        return Path(tmp_name).read_bytes()
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
+def create_full_backup_tar_gz() -> bytes:
+    """Create a .tar.gz containing consistent cache.db backup and .env (if present)."""
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    now = time.time()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        if DB_PATH.exists():
+            db_bytes = create_db_backup_bytes()
+            if db_bytes:
+                ti = tarfile.TarInfo(name="cache.db")
+                ti.size = len(db_bytes)
+                ti.mtime = int(now)
+                tar.addfile(ti, io.BytesIO(db_bytes))
+        if ENV_PATH.exists():
+            env_bytes = ENV_PATH.read_bytes()
+            ti = tarfile.TarInfo(name=".env")
+            ti.size = len(env_bytes)
+            ti.mtime = int(now)
+            ti.mode = 0o600
+            tar.addfile(ti, io.BytesIO(env_bytes))
+    return buf.getvalue()
+

@@ -61,6 +61,10 @@
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg>
           <span>Логи</span>
         </button>
+        <button type="button" class="nav-item" data-tab="cache" role="tab" aria-selected="false" title="Кэш и очередь">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+          <span>Кэш и очередь</span>
+        </button>
         <button type="button" class="nav-item" data-tab="whitelist" role="tab" aria-selected="false" title="Вайтлист">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
           <span>Вайтлист</span>
@@ -374,6 +378,51 @@
           </section>
         </section>
 
+        <!-- КЭШ И ОЧЕРЕДЬ -->
+        <section id="tab-cache" class="tab-panel">
+          <div class="vitals-grid" style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));">
+            <section class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Очередь загрузок</h2>
+                  <p class="muted desc" id="queue-meta">Обновляется вместе со вкладкой.</p>
+                </div>
+                <button type="button" class="btn btn-sm" id="btn-queue-refresh">Обновить</button>
+              </div>
+              <div id="queue-view" class="wl-list">
+                <div class="empty-state">Очередь свободна.</div>
+              </div>
+            </section>
+
+            <section class="card">
+              <h2>Бэкап и экспорт</h2>
+              <p class="muted desc">Скачивание согласованной копии SQLite базы и конфигурации.</p>
+              <div class="form-actions" style="flex-wrap: wrap; gap: 8px;">
+                <a class="btn btn-primary btn-sm" href="/api/backup/full" download>Полный архив (.tar.gz)</a>
+                <a class="btn btn-sm" href="/api/backup/db" download>cache.db</a>
+                <a class="btn btn-sm" href="/api/backup/env" download>.env</a>
+              </div>
+            </section>
+          </div>
+
+          <section class="card" style="margin-top: 16px;">
+            <div class="card-head">
+              <div>
+                <h2>Кэш файлов (file_cache)</h2>
+                <p class="muted desc" id="cache-meta">Записей: --</p>
+              </div>
+              <button type="button" class="btn btn-sm" id="btn-cache-clear">Очистить всё</button>
+            </div>
+            <form id="cache-search-form" class="wl-form" style="margin-bottom: 12px;">
+              <input id="cache-search" type="text" placeholder="Поиск по названию, автору или URL...">
+              <button type="submit" class="btn btn-primary">Найти</button>
+            </form>
+            <div id="cache-list" class="wl-list">
+              <div class="empty-state">Загрузка...</div>
+            </div>
+          </section>
+        </section>
+
         <!-- ВАЙТЛИСТ -->
         <section id="tab-whitelist" class="tab-panel">
           <section class="card card-narrow">
@@ -477,6 +526,10 @@
       <button type="button" class="bnav-item" data-tab="logs">
         <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg>
         <span>Логи</span>
+      </button>
+      <button type="button" class="bnav-item" data-tab="cache">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+        <span>Кэш</span>
       </button>
       <button type="button" class="bnav-item" data-tab="whitelist">
         <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>

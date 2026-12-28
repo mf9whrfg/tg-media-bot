@@ -7,6 +7,7 @@
   const TAB_TITLES = {
     overview: "Обзор",
     logs: "Логи",
+    cache: "Кэш и очередь",
     whitelist: "Вайтлист",
     settings: "Настройки",
     terminal: "Терминал"
@@ -195,6 +196,7 @@
     loadLogs(true);
     if (state.activeTab === "settings") loadEnv();
     if (state.activeTab === "whitelist") loadWhitelist();
+    if (state.activeTab === "cache") { loadQueue(); loadCache(); }
   }
 
   function startPolling() {
@@ -237,6 +239,7 @@
     });
     if (name === "settings") loadEnv();
     if (name === "whitelist") loadWhitelist();
+    if (name === "cache") { loadQueue(); loadCache(); }
     if (name === "logs") loadLogs(false);
     if (name === "overview") {
       loadStatus(false);
@@ -945,6 +948,152 @@
     });
   }
 
+  async function loadQueue() {
+    const view = $("queue-view");
+    const meta = $("queue-meta");
+    if (!view || !meta) return;
+    try {
+      const { ok, data } = await api("/api/queue");
+      if (!ok || !data.ok) {
+        meta.textContent = "Ошибка загрузки очереди";
+        return;
+      }
+      if (!data.available) {
+        meta.textContent = "Бот ещё не записывал состояние очереди.";
+        view.innerHTML = '<div class="empty-state">Очередь свободна.</div>';
+        return;
+      }
+      const act = data.active;
+      const wait = Array.isArray(data.waiting) ? data.waiting : [];
+      meta.textContent = (act ? "Активна • " : "Свободна • ") + `В ожидании: ${data.waiting_count || 0}`;
+      view.innerHTML = "";
+      if (!act && wait.length === 0) {
+        view.innerHTML = '<div class="empty-state">Очередь свободна.</div>';
+        return;
+      }
+      const addRow = (badge, item) => {
+        const row = document.createElement("div");
+        row.className = "wl-row";
+        const info = document.createElement("div");
+        info.className = "wl-info";
+        const idEl = document.createElement("div");
+        idEl.className = "wl-id";
+        idEl.textContent = `${badge} ${item.kind || "Задача"} #${item.id || ""}`;
+        const noteEl = document.createElement("div");
+        noteEl.className = "wl-note";
+        noteEl.textContent = item.target ? item.target : (item.user_id ? `user ${item.user_id}` : "");
+        info.appendChild(idEl);
+        if (noteEl.textContent) info.appendChild(noteEl);
+        row.appendChild(info);
+        view.appendChild(row);
+      };
+      if (act) addRow("[Активна]", act);
+      wait.forEach((it, idx) => addRow(`[#${idx + 1}]`, it));
+    } catch (_) {
+      meta.textContent = "Не удалось загрузить очередь";
+    }
+  }
+
+  async function loadCache(query) {
+    const list = $("cache-list");
+    const meta = $("cache-meta");
+    if (!list || !meta) return;
+    const q = typeof query === "string" ? query : ($("cache-search") ? $("cache-search").value.trim() : "");
+    try {
+      const url = "/api/cache?limit=60" + (q ? "&q=" + encodeURIComponent(q) : "");
+      const { ok, data } = await api(url);
+      if (!ok || !data.ok) {
+        meta.textContent = "Ошибка чтения кэша";
+        return;
+      }
+      meta.textContent = `Записей: ${data.total || 0} • Размер БД: ${formatBytes(data.db_size || 0)}`;
+      const items = Array.isArray(data.items) ? data.items : [];
+      list.innerHTML = "";
+      if (!items.length) {
+        list.innerHTML = '<div class="empty-state">Ничего не найдено.</div>';
+        return;
+      }
+      const kindLabels = { audio: "Аудио", video: "Видео", animation: "GIF", video_note: "Кружочек", voice: "Голосовое" };
+      items.forEach((it) => {
+        const row = document.createElement("div");
+        row.className = "wl-row";
+        const info = document.createElement("div");
+        info.className = "wl-info";
+        const titleEl = document.createElement("div");
+        titleEl.className = "wl-id";
+        titleEl.textContent = (it.title || it.cache_key).slice(0, 80);
+        const subEl = document.createElement("div");
+        subEl.className = "wl-note mono";
+        const kl = kindLabels[it.kind] || it.kind;
+        subEl.textContent = [kl, it.performer, it.cache_key.slice(0, 64)].filter(Boolean).join(" • ");
+        info.appendChild(titleEl);
+        info.appendChild(subEl);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-sm";
+        delBtn.textContent = "Удалить";
+        delBtn.addEventListener("click", async () => {
+          delBtn.disabled = true;
+          try {
+            const res = await api("/api/cache", {
+              method: "POST",
+              body: JSON.stringify({ action: "delete", cache_key: it.cache_key })
+            });
+            if (res.ok && res.data.ok) {
+              showToast("Запись удалена из кэша");
+              loadCache();
+            } else {
+              showToast(res.data.error || "Ошибка удаления", true);
+            }
+          } catch (_) {
+            showToast("Ошибка сети", true);
+          } finally {
+            delBtn.disabled = false;
+          }
+        });
+
+        row.appendChild(info);
+        row.appendChild(delBtn);
+        list.appendChild(row);
+      });
+    } catch (_) {
+      meta.textContent = "Не удалось загрузить кэш";
+    }
+  }
+
+  function bindCacheEvents() {
+    const qBtn = $("btn-queue-refresh");
+    if (qBtn) qBtn.addEventListener("click", () => loadQueue());
+    const sForm = $("cache-search-form");
+    if (sForm) {
+      sForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        loadCache();
+      });
+    }
+    const cBtn = $("btn-cache-clear");
+    if (cBtn) {
+      cBtn.addEventListener("click", async () => {
+        if (!window.confirm("Очистить весь кэш file_id?")) return;
+        try {
+          const res = await api("/api/cache", {
+            method: "POST",
+            body: JSON.stringify({ action: "clear" })
+          });
+          if (res.ok && res.data.ok) {
+            showToast(res.data.message || "Кэш очищен");
+            loadCache();
+          } else {
+            showToast(res.data.error || "Ошибка очистки", true);
+          }
+        } catch (_) {
+          showToast("Ошибка сети", true);
+        }
+      });
+    }
+  }
+
   async function init() {
     try {
       const savedTheme = localStorage.getItem("panel_theme");
@@ -958,6 +1107,7 @@
     }
 
     bindEvents();
+    bindCacheEvents();
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
