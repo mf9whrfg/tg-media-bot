@@ -74,14 +74,17 @@ USER_STATES = {}
 STATE_LOCK = threading.Lock()
 STATE_TTL = 300
 MAX_GIF_SEC = 15
-QUEUE_STATE_PATH = Path(__file__).with_name("queue_state.json")
+_SCRIPT_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.environ["DATA_DIR"]).resolve() if os.environ.get("DATA_DIR", "").strip() else _SCRIPT_DIR
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+QUEUE_STATE_PATH = DATA_DIR / "queue_state.json"
 try:
     MAX_USER_QUEUE = max(1, int(os.environ.get("MAX_USER_QUEUE", "2")))
 except ValueError:
     MAX_USER_QUEUE = 2
 
 # Persistent SQLite cache for Telegram file_id, whitelist, settings, users
-CACHE_DB_PATH = Path(__file__).with_name("cache.db")
+CACHE_DB_PATH = DATA_DIR / "cache.db"
 DB_LOCK = threading.Lock()
 
 URL_RE = re.compile(r"https?://[^\s]+", re.IGNORECASE)
@@ -1353,7 +1356,10 @@ def _get_cookies_file() -> str:
     env_path = os.environ.get("YTDLP_COOKIES", "").strip()
     if env_path and os.path.isfile(env_path):
         return env_path
-    default_path = Path(__file__).with_name("cookies.txt")
+    space_path = DATA_DIR / "cookies.txt"
+    if space_path.is_file():
+        return str(space_path)
+    default_path = _SCRIPT_DIR / "cookies.txt"
     if default_path.is_file():
         return str(default_path)
     return ""

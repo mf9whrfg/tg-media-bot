@@ -10,3 +10,4 @@ cache.db-*
 cookies.txt
 queue_state.json
 queue_state.tmp
+spaces/

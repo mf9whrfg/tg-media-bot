@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import socket
@@ -25,6 +26,10 @@ PANEL_LOG = REPO_DIR / "panel.log"
 BOT_LOG = REPO_DIR / "bot.log"
 RUN_COMMIT_FILE = REPO_DIR / ".running_commit"
 BOT_PAUSED_FILE = REPO_DIR / ".bot_paused"
+SPACES_DIR = REPO_DIR / "spaces"
+
+SPACE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+RESERVED_SPACE_IDS = {"default", "bot", "panel", "deploy", "all"}
 
 EDITABLE_ENV_KEYS = ("BOT_TOKEN", "ADMIN_ID", "PANEL_PORT", "PANEL_PIN")
 SECRET_ENV_KEYS = ("BOT_TOKEN", "PANEL_PIN")
@@ -907,11 +912,20 @@ def _spawn_detached_sh(script: str):
     )
 
 
+def _kill_tmux_session_script(session: str) -> str:
+    s_q = shlex.quote(session)
+    return (
+        f"for p in $(tmux list-panes -t {s_q} -F '#{{pane_pid}}' 2>/dev/null); do "
+        "pkill -P \"$p\" 2>/dev/null; "
+        "done; "
+        f"tmux kill-session -t {s_q} 2>/dev/null"
+    )
+
+
 def _restart_bot_sync():
     repo_q = shlex.quote(str(REPO_DIR))
     script = (
-        "tmux kill-session -t bot 2>/dev/null; "
-        "pkill -f 'python.*bot\\.py' 2>/dev/null; "
+        f"{_kill_tmux_session_script('bot')}; "
         "sleep 1; "
         f"tmux new -d -s bot 'sh {repo_q}/run.sh'"
     )
@@ -922,8 +936,7 @@ def _restart_bot_detached():
     repo_q = shlex.quote(str(REPO_DIR))
     script = (
         "sleep 1; "
-        "tmux kill-session -t bot 2>/dev/null; "
-        "pkill -f 'python.*bot\\.py' 2>/dev/null; "
+        f"{_kill_tmux_session_script('bot')}; "
         "sleep 1; "
         f"tmux new -d -s bot 'sh {repo_q}/run.sh'"
     )
@@ -1018,7 +1031,7 @@ def run_server_action(action: str, detached: bool = False) -> dict:
             BOT_PAUSED_FILE.write_text(str(int(time.time())), encoding="utf-8")
         except OSError:
             pass
-        _run_cmd(["sh", "-c", "tmux kill-session -t bot 2>/dev/null; pkill -f 'python.*bot\\.py' 2>/dev/null"], timeout=6)
+        _run_cmd(["sh", "-c", _kill_tmux_session_script("bot")], timeout=6)
         invalidate_caches("services")
         return {"ok": True, "message": "Бот остановлен (автозапуск на паузе до следующего запуска)"}
 
@@ -1330,4 +1343,613 @@ def create_full_backup_tar_gz() -> bytes:
             ti.mode = 0o600
             tar.addfile(ti, io.BytesIO(env_bytes))
     return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Multi-bot Spaces (изолированные пространства для запуска нескольких ботов)
+# ---------------------------------------------------------------------------
+
+def _validate_space_id(raw: str) -> str:
+    sid = (raw or "").strip().lower()
+    if not sid:
+        return ""
+    if sid in RESERVED_SPACE_IDS:
+        return ""
+    if not SPACE_ID_RE.match(sid):
+        return ""
+    return sid
+
+
+def _slugify_space_id(name: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", (name or "").lower()).strip("-_")
+    cleaned = re.sub(r"-{2,}", "-", cleaned)[:24]
+    if not cleaned or cleaned in RESERVED_SPACE_IDS:
+        cleaned = f"bot-{int(time.time()) % 10000}"
+    if not cleaned[0].isalnum():
+        cleaned = "b-" + cleaned
+    return cleaned[:32]
+
+
+def _space_dir(space_id: str) -> Path:
+    return (SPACES_DIR / space_id).resolve()
+
+
+def _space_tmux_name(space_id: str) -> str:
+    return "bot" if space_id == "default" else f"bot-{space_id}"
+
+
+def _read_env_at(path: Path) -> dict:
+    data = {}
+    if not path.exists():
+        return data
+    try:
+        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            data[key] = val
+    except OSError:
+        pass
+    return data
+
+
+def _write_env_at(path: Path, updates: dict, delete_keys=None) -> tuple:
+    """Atomically update a .env file. Returns (ok, error_or_empty, changed_keys)."""
+    delete_set = {str(k).strip() for k in (delete_keys or []) if str(k).strip()}
+    clean_updates = {}
+    for k, v in (updates or {}).items():
+        key = str(k).strip()
+        if not key or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            return False, f"Недопустимое имя переменной: {key}", []
+        if v is None:
+            continue
+        val = str(v).strip()
+        if "\n" in val or "\r" in val:
+            return False, f"Недопустимый перевод строки в {key}", []
+        clean_updates[key] = val
+
+    existing_lines = []
+    if path.exists():
+        try:
+            existing_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            existing_lines = []
+
+    current_env = _read_env_at(path)
+    changed_keys = [k for k, v in clean_updates.items() if current_env.get(k, "") != v]
+    for k in delete_set:
+        if k in current_env:
+            changed_keys.append(k)
+
+    seen = set()
+    new_lines = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k = stripped.split("=", 1)[0].strip()
+            if k in delete_set and k not in clean_updates:
+                continue
+            if k in clean_updates:
+                if k not in seen:
+                    new_lines.append(f"{k}={clean_updates[k]}")
+                    seen.add(k)
+                continue
+        new_lines.append(line)
+
+    for k, v in clean_updates.items():
+        if k not in seen:
+            new_lines.append(f"{k}={v}")
+
+    content = ("\n".join(new_lines).rstrip("\n") + "\n") if new_lines else ""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".env.tmp.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+        if os.name == "posix":
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp_name, path)
+    except Exception as e:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        return False, f"Не удалось записать .env: {e}", []
+    return True, "", changed_keys
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        p = Path(f"{path}{suffix}")
+        if p.exists():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _write_space_run_script(meta: dict) -> Path:
+    sid = meta["id"]
+    sdir = _space_dir(sid)
+    sdir.mkdir(parents=True, exist_ok=True)
+    kind = meta.get("kind", "media-bot")
+    cmd = (meta.get("command") or "").strip()
+    app_dir = sdir / "app"
+    work_dir = app_dir if (kind == "custom" and app_dir.is_dir()) else sdir
+
+    sdir_q = shlex.quote(str(sdir))
+    repo_q = shlex.quote(str(REPO_DIR))
+    work_q = shlex.quote(str(work_dir))
+
+    if kind == "media-bot":
+        run_block = f"""    if [ -z "$BOT_TOKEN" ]; then
+        echo "[$(date '+%F %T')] BOT_TOKEN не задан для пространства {sid}"
+        sleep 15
+        continue
+    fi
+    DATA_DIR={sdir_q} python -u {repo_q}/bot.py"""
+    else:
+        exec_cmd = cmd or "python -u main.py"
+        run_block = f"""    {exec_cmd}"""
+
+    script = f"""#!/bin/sh
+# Auto-generated runner for space: {sid}
+SPACE_DIR={sdir_q}
+WORK_DIR={work_q}
+cd "$WORK_DIR" || exit 1
+
+while true; do
+    if [ -f "$SPACE_DIR/.env" ]; then
+        set -a
+        . "$SPACE_DIR/.env"
+        set +a
+    fi
+
+{run_block}
+    EXIT_CODE=$?
+    echo "[$(date '+%F %T')] process exited (code $EXIT_CODE), restarting in 5s..."
+    sleep 5
+done
+"""
+    run_path = sdir / "run.sh"
+    run_path.write_text(script, encoding="utf-8", newline="\n")
+    if os.name == "posix":
+        try:
+            os.chmod(run_path, 0o755)
+        except OSError:
+            pass
+    return run_path
+
+
+def _load_space_meta(space_id: str):
+    sdir = _space_dir(space_id)
+    meta_file = sdir / "space.json"
+    if not meta_file.is_file():
+        return None
+    try:
+        data = json.loads(meta_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data["id"] = space_id
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _save_space_meta(meta: dict):
+    sdir = _space_dir(meta["id"])
+    sdir.mkdir(parents=True, exist_ok=True)
+    meta_file = sdir / "space.json"
+    meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _mask_env_dict(env: dict) -> list:
+    items = []
+    for k, v in env.items():
+        is_secret = any(s in k.upper() for s in ("TOKEN", "SECRET", "KEY", "PASS", "PIN"))
+        items.append({
+            "key": k,
+            "is_secret": is_secret,
+            "configured": bool(v),
+            "value": "" if is_secret else v,
+            "preview": _mask_value(v) if is_secret else v,
+        })
+    return items
+
+
+def _build_space_summary(meta: dict, sessions: set) -> dict:
+    sid = meta["id"]
+    is_default = sid == "default"
+    if is_default:
+        sdir = REPO_DIR
+        tmux_name = "bot"
+        env = read_env_file()
+        paused = BOT_PAUSED_FILE.exists()
+        db_path = DB_PATH
+        kind = "media-bot"
+    else:
+        sdir = _space_dir(sid)
+        tmux_name = _space_tmux_name(sid)
+        env = _read_env_at(sdir / ".env")
+        paused = (sdir / ".paused").exists()
+        db_path = sdir / "cache.db"
+        kind = meta.get("kind", "media-bot")
+
+    token = env.get("BOT_TOKEN", "")
+    return {
+        "id": sid,
+        "name": meta.get("name", sid),
+        "kind": kind,
+        "is_default": is_default,
+        "tmux_session": tmux_name,
+        "running": tmux_name in sessions,
+        "paused": paused,
+        "command": meta.get("command", ""),
+        "git_url": meta.get("git_url", ""),
+        "has_app_repo": (sdir / "app" / ".git").is_dir() if not is_default else (REPO_DIR / ".git").is_dir(),
+        "token_configured": bool(token.strip()),
+        "token_preview": _mask_value(token),
+        "admin_id": env.get("ADMIN_ID", ""),
+        "env_count": len(env),
+        "env_items": _mask_env_dict(env),
+        "db_size": _dir_size_bytes(db_path) if db_path.exists() else 0,
+        "created_at": meta.get("created_at", 0),
+        "path": str(sdir),
+    }
+
+
+def list_spaces(force: bool = False) -> list:
+    sessions = _tmux_sessions()
+    result = [
+        _build_space_summary(
+            {
+                "id": "default",
+                "name": "Основной бот (tg-media-bot)",
+                "kind": "media-bot",
+                "command": "python -u bot.py",
+                "git_url": "",
+                "created_at": 0,
+            },
+            sessions,
+        )
+    ]
+    if SPACES_DIR.is_dir():
+        for entry in sorted(SPACES_DIR.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir():
+                continue
+            sid = _validate_space_id(entry.name)
+            if not sid:
+                continue
+            meta = _load_space_meta(sid)
+            if meta is None:
+                continue
+            result.append(_build_space_summary(meta, sessions))
+    return result
+
+
+def create_space(
+    name: str,
+    space_id: str = "",
+    kind: str = "media-bot",
+    command: str = "",
+    git_url: str = "",
+    bot_token: str = "",
+    admin_id: str = "",
+    extra_env: dict = None,
+    auto_start: bool = False,
+) -> dict:
+    clean_name = (name or "").strip()[:64]
+    if not clean_name:
+        return {"ok": False, "error": "Укажи название пространства"}
+
+    sid = _validate_space_id(space_id) if space_id else _slugify_space_id(clean_name)
+    if not sid:
+        return {
+            "ok": False,
+            "error": "ID должен содержать только латиницу (a-z), цифры, «-» и «_» (не default/bot/panel/deploy)",
+        }
+
+    sdir = _space_dir(sid)
+    if sdir.exists():
+        return {"ok": False, "error": f"Пространство «{sid}» уже существует"}
+
+    sp_kind = "custom" if kind == "custom" else "media-bot"
+    clean_cmd = (command or "").strip()
+    clean_git = (git_url or "").strip()
+
+    if sp_kind == "custom" and not clean_cmd:
+        clean_cmd = "python -u main.py"
+
+    if clean_git and not re.match(r"^(https?://|git@|ssh://)", clean_git):
+        return {"ok": False, "error": "Некорректный Git URL (нужен https://, ssh:// или git@)"}
+
+    if admin_id and str(admin_id).strip():
+        try:
+            int(str(admin_id).strip())
+        except ValueError:
+            return {"ok": False, "error": "ADMIN_ID должен быть числом"}
+
+    SPACES_DIR.mkdir(parents=True, exist_ok=True)
+    sdir.mkdir(parents=True, exist_ok=True)
+
+    # Optional git clone into spaces/<id>/app
+    if sp_kind == "custom" and clean_git:
+        rc, _, err = _run_cmd(
+            ["git", "clone", "--depth", "1", clean_git, str(sdir / "app")],
+            timeout=90,
+            cwd=sdir,
+        )
+        if rc != 0:
+            shutil.rmtree(sdir, ignore_errors=True)
+            return {"ok": False, "error": f"Ошибка git clone: {(err or 'не удалось клонировать')[:200]}"}
+        req_file = sdir / "app" / "requirements.txt"
+        if req_file.is_file():
+            _run_cmd(
+                [sys.executable, "-m", "pip", "install", "-q", "-r", str(req_file)],
+                timeout=180,
+                cwd=sdir / "app",
+            )
+
+    meta = {
+        "id": sid,
+        "name": clean_name,
+        "kind": sp_kind,
+        "command": clean_cmd if sp_kind == "custom" else "python -u bot.py",
+        "git_url": clean_git if sp_kind == "custom" else "",
+        "created_at": int(time.time()),
+    }
+    _save_space_meta(meta)
+
+    env_data = {}
+    if bot_token and str(bot_token).strip():
+        env_data["BOT_TOKEN"] = str(bot_token).strip()
+    if admin_id and str(admin_id).strip():
+        env_data["ADMIN_ID"] = str(admin_id).strip()
+    if isinstance(extra_env, dict):
+        for k, v in extra_env.items():
+            if str(k).strip() and v is not None:
+                env_data[str(k).strip()] = str(v).strip()
+
+    ok, err, _ = _write_env_at(sdir / ".env", env_data)
+    if not ok:
+        shutil.rmtree(sdir, ignore_errors=True)
+        return {"ok": False, "error": err}
+
+    _write_space_run_script(meta)
+
+    msg = f"Пространство «{clean_name}» ({sid}) создано"
+    if auto_start:
+        st_res = space_action(sid, "start")
+        if st_res.get("ok"):
+            msg += " и запущено"
+        else:
+            msg += f", но не запустилось: {st_res.get('error', '')}"
+
+    return {
+        "ok": True,
+        "message": msg,
+        "space": _build_space_summary(meta, _tmux_sessions()),
+        "spaces": list_spaces(force=True),
+    }
+
+
+def update_space(
+    space_id: str,
+    name: str = None,
+    command: str = None,
+    bot_token: str = None,
+    admin_id: str = None,
+    extra_env: dict = None,
+    delete_env_keys=None,
+    restart_if_running: bool = True,
+) -> dict:
+    sid = _validate_space_id(space_id)
+    if not sid:
+        return {"ok": False, "error": "Нельзя изменять это пространство здесь"}
+    meta = _load_space_meta(sid)
+    if meta is None:
+        return {"ok": False, "error": f"Пространство «{sid}» не найдено"}
+
+    if name is not None and str(name).strip():
+        meta["name"] = str(name).strip()[:64]
+    if command is not None and meta.get("kind") == "custom":
+        cmd = str(command).strip()
+        if cmd:
+            meta["command"] = cmd
+
+    if admin_id is not None and str(admin_id).strip():
+        try:
+            int(str(admin_id).strip())
+        except ValueError:
+            return {"ok": False, "error": "ADMIN_ID должен быть числом"}
+
+    env_updates = {}
+    if bot_token is not None and str(bot_token).strip():
+        env_updates["BOT_TOKEN"] = str(bot_token).strip()
+    if admin_id is not None and str(admin_id).strip():
+        env_updates["ADMIN_ID"] = str(admin_id).strip()
+    if isinstance(extra_env, dict):
+        for k, v in extra_env.items():
+            key = str(k).strip()
+            if not key or v is None:
+                continue
+            val = str(v).strip()
+            if val == "" and any(s in key.upper() for s in ("TOKEN", "SECRET", "KEY", "PASS", "PIN")):
+                continue
+            env_updates[key] = val
+
+    sdir = _space_dir(sid)
+    if env_updates or delete_env_keys:
+        ok, err, changed = _write_env_at(sdir / ".env", env_updates, delete_keys=delete_env_keys)
+        if not ok:
+            return {"ok": False, "error": err}
+    else:
+        changed = []
+
+    _save_space_meta(meta)
+    _write_space_run_script(meta)
+
+    tmux_name = _space_tmux_name(sid)
+    msg = "Настройки пространства сохранены"
+    if restart_if_running and _tmux_has(tmux_name) and (changed or command is not None):
+        r = space_action(sid, "restart")
+        if r.get("ok"):
+            msg += ", бот перезапущен"
+
+    return {
+        "ok": True,
+        "message": msg,
+        "space": _build_space_summary(meta, _tmux_sessions()),
+        "spaces": list_spaces(force=True),
+    }
+
+
+def space_action(space_id: str, action: str) -> dict:
+    raw_id = (space_id or "").strip().lower()
+    act = (action or "").strip().lower()
+
+    if raw_id == "default":
+        if act == "start":
+            res = run_server_action("start_bot")
+        elif act == "stop":
+            res = run_server_action("stop_bot")
+        elif act == "restart":
+            res = run_server_action("restart_bot")
+        else:
+            return {"ok": False, "error": "Для основного бота доступны только start / stop / restart"}
+        res["spaces"] = list_spaces(force=True)
+        return res
+
+    sid = _validate_space_id(raw_id)
+    if not sid:
+        return {"ok": False, "error": "Некорректный ID пространства"}
+    meta = _load_space_meta(sid)
+    if meta is None:
+        return {"ok": False, "error": f"Пространство «{sid}» не найдено"}
+
+    sdir = _space_dir(sid)
+    tmux_name = _space_tmux_name(sid)
+    paused_file = sdir / ".paused"
+
+    if act == "start":
+        if paused_file.exists():
+            try:
+                paused_file.unlink()
+            except OSError:
+                pass
+        if _tmux_has(tmux_name):
+            return {"ok": True, "message": f"{meta['name']} уже запущен", "spaces": list_spaces(force=True)}
+        run_path = _write_space_run_script(meta)
+        rc, _, err = _run_cmd(
+            ["tmux", "new", "-d", "-s", tmux_name, f"sh {shlex.quote(str(run_path))}"],
+            timeout=6,
+        )
+        invalidate_caches("services")
+        if rc == 0:
+            return {"ok": True, "message": f"Пространство «{meta['name']}» запущено", "spaces": list_spaces(force=True)}
+        return {"ok": False, "error": err or f"Не удалось запустить tmux-сессию {tmux_name}"}
+
+    if act == "stop":
+        try:
+            paused_file.write_text(str(int(time.time())), encoding="utf-8")
+        except OSError:
+            pass
+        _run_cmd(["sh", "-c", _kill_tmux_session_script(tmux_name)], timeout=6)
+        invalidate_caches("services")
+        return {"ok": True, "message": f"Пространство «{meta['name']}» остановлено", "spaces": list_spaces(force=True)}
+
+    if act == "restart":
+        if paused_file.exists():
+            try:
+                paused_file.unlink()
+            except OSError:
+                pass
+        run_path = _write_space_run_script(meta)
+        script = (
+            f"{_kill_tmux_session_script(tmux_name)}; "
+            "sleep 1; "
+            f"tmux new -d -s {shlex.quote(tmux_name)} 'sh {shlex.quote(str(run_path))}'"
+        )
+        rc, _, err = _run_cmd(["sh", "-c", script], timeout=10)
+        invalidate_caches("services")
+        if rc == 0:
+            return {"ok": True, "message": f"Пространство «{meta['name']}» перезапущено", "spaces": list_spaces(force=True)}
+        return {"ok": False, "error": err or f"Не удалось перезапустить {tmux_name}"}
+
+    if act == "git_pull":
+        app_dir = sdir / "app"
+        if not (app_dir / ".git").is_dir():
+            return {"ok": False, "error": "У этого пространства нет git-репозитория в папке app/"}
+        rc, out, err = _run_cmd(["git", "pull", "--ff-only"], timeout=60, cwd=app_dir)
+        if rc != 0:
+            return {"ok": False, "error": f"Ошибка git pull: {(err or out)[:200]}"}
+        msg = f"Код обновлён: {(out or 'OK').splitlines()[0][:100]}"
+        if _tmux_has(tmux_name):
+            space_action(sid, "restart")
+            msg += ", бот перезапущен"
+        return {"ok": True, "message": msg, "spaces": list_spaces(force=True)}
+
+    if act == "delete":
+        _run_cmd(["sh", "-c", _kill_tmux_session_script(tmux_name)], timeout=6)
+        try:
+            shutil.rmtree(sdir)
+        except OSError as e:
+            return {"ok": False, "error": f"Не удалось удалить папку: {e}"}
+        invalidate_caches("services")
+        return {"ok": True, "message": f"Пространство «{meta['name']}» ({sid}) удалено", "spaces": list_spaces(force=True)}
+
+    return {"ok": False, "error": f"Неизвестное действие: {act}"}
+
+
+def get_space_logs(space_id: str, lines: int = 200, since_sig: str = "") -> dict:
+    raw_id = (space_id or "default").strip().lower()
+    if raw_id == "default":
+        return get_logs(source="bot", lines=lines, since_sig=since_sig)
+
+    sid = _validate_space_id(raw_id)
+    if not sid:
+        return {"ok": False, "source": raw_id, "text": "Некорректный ID пространства", "sig": ""}
+    meta = _load_space_meta(sid)
+    if meta is None:
+        return {"ok": False, "source": sid, "text": f"Пространство «{sid}» не найдено", "sig": ""}
+
+    lines = max(10, min(1000, int(lines)))
+    tmux_name = _space_tmux_name(sid)
+    sdir = _space_dir(sid)
+    size_bytes = 0
+    rc, out, _ = _run_cmd(["tmux", "capture-pane", "-pt", tmux_name, "-S", f"-{lines}"], timeout=3)
+    if rc == 0:
+        text = "\n".join(out.splitlines()[-lines:]).rstrip() or f"Сессия {tmux_name} запущена, вывод пока пуст."
+        size_bytes = len(text.encode("utf-8", errors="replace"))
+    else:
+        fallback, size_bytes = _tail_file(sdir / "bot.log", lines)
+        if fallback:
+            text = fallback
+        elif (sdir / ".paused").exists():
+            text = "Бот остановлен вручную (нажми «Старт» в пространстве)."
+        else:
+            text = f"tmux-сессия {tmux_name} не найдена."
+
+    sig = _log_sig(text)
+    if since_sig and since_sig == sig:
+        return {"ok": True, "source": sid, "unchanged": True, "sig": sig, "size_bytes": size_bytes}
+    return {
+        "ok": True,
+        "source": sid,
+        "text": text,
+        "sig": sig,
+        "line_count": len(text.splitlines()) if text else 0,
+        "size_bytes": size_bytes,
+    }
+
 

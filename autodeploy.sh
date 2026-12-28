@@ -18,8 +18,10 @@ trim_log() {
 
 restart_bot() {
     REASON="$1"
+    for p in $(tmux list-panes -t bot -F '#{pane_pid}' 2>/dev/null); do
+        pkill -P "$p" 2>/dev/null
+    done
     tmux kill-session -t bot 2>/dev/null
-    pkill -f "python.*bot\.py" 2>/dev/null
     sleep 1
     tmux new -d -s bot "sh $REPO_DIR/run.sh"
     echo "[$(date '+%F %T')] restarted bot ($REASON)" >> "$LOG"

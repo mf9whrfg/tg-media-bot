@@ -6,6 +6,7 @@
   const THEME_META_COLORS = { dark: "#0D1117", oled: "#000000", light: "#EEF2F6" };
   const TAB_TITLES = {
     overview: "Обзор",
+    spaces: "Пространства",
     logs: "Логи",
     cache: "Кэш и очередь",
     whitelist: "Вайтлист",
@@ -31,6 +32,9 @@
     svcFilter: "all",
     lastSvc: null,
     lastSshCmd: "",
+    spaces: [],
+    activeLogSpaceId: "",
+    editDeleteEnvKeys: [],
     statusTimer: null,
     logTimer: null,
     statusCtrl: null,
@@ -197,6 +201,7 @@
     if (state.activeTab === "settings") loadEnv();
     if (state.activeTab === "whitelist") loadWhitelist();
     if (state.activeTab === "cache") { loadQueue(); loadCache(); }
+    if (state.activeTab === "spaces") loadSpaces();
   }
 
   function startPolling() {
@@ -240,6 +245,7 @@
     if (name === "settings") loadEnv();
     if (name === "whitelist") loadWhitelist();
     if (name === "cache") { loadQueue(); loadCache(); }
+    if (name === "spaces") loadSpaces();
     if (name === "logs") loadLogs(false);
     if (name === "overview") {
       loadStatus(false);
@@ -644,6 +650,7 @@
   /* Command Palette (Ctrl+K) */
   const PALETTE_COMMANDS = [
     { label: "Перейти: Обзор", hint: "раздел", run: () => switchTab("overview") },
+    { label: "Перейти: Пространства (боты)", hint: "раздел", run: () => switchTab("spaces") },
     { label: "Перейти: Логи", hint: "раздел", run: () => switchTab("logs") },
     { label: "Перейти: Вайтлист", hint: "раздел", run: () => switchTab("whitelist") },
     { label: "Перейти: Настройки (.env)", hint: "раздел", run: () => switchTab("settings") },
@@ -1094,6 +1101,370 @@
     }
   }
 
+  function parseExtraEnvText(raw) {
+    const out = {};
+    if (!raw) return out;
+    raw.split(/\r?\n/).forEach((line) => {
+      const s = line.trim();
+      if (!s || s.startsWith("#") || !s.includes("=")) return;
+      const idx = s.indexOf("=");
+      const k = s.slice(0, idx).trim();
+      const v = s.slice(idx + 1).trim();
+      if (k) out[k] = v;
+    });
+    return out;
+  }
+
+  async function loadSpaces() {
+    const meta = $("spaces-meta");
+    if (!meta) return;
+    try {
+      const { ok, data } = await api("/api/spaces");
+      if (!ok || !data.ok) {
+        meta.textContent = "Ошибка загрузки пространств";
+        return;
+      }
+      renderSpaces(Array.isArray(data.spaces) ? data.spaces : []);
+    } catch (_) {
+      meta.textContent = "Не удалось загрузить пространства";
+    }
+  }
+
+  function renderSpaces(spaces) {
+    state.spaces = spaces;
+    const list = $("spaces-list");
+    const meta = $("spaces-meta");
+    if (!list || !meta) return;
+    const runningCount = spaces.filter((s) => s.running).length;
+    meta.textContent = `Всего: ${spaces.length} • Запущено: ${runningCount}`;
+    list.innerHTML = "";
+    if (!spaces.length) {
+      list.innerHTML = '<div class="empty-state">Пространств пока нет.</div>';
+      return;
+    }
+
+    spaces.forEach((sp) => {
+      const card = document.createElement("div");
+      card.className = "space-card" + (sp.running ? " is-running" : "");
+
+      const top = document.createElement("div");
+      top.className = "space-top";
+
+      const titleWrap = document.createElement("div");
+      titleWrap.className = "space-title-wrap";
+      const nameEl = document.createElement("div");
+      nameEl.className = "space-name";
+      nameEl.textContent = sp.name || sp.id;
+      const subEl = document.createElement("div");
+      subEl.className = "space-sub";
+      const kindEl = document.createElement("span");
+      kindEl.className = "space-kind" + (sp.kind === "custom" ? " custom" : "");
+      kindEl.textContent = sp.kind === "custom" ? "Свой бот" : "tg-media-bot";
+      const idEl = document.createElement("span");
+      idEl.className = "mono";
+      idEl.textContent = sp.id;
+      subEl.appendChild(kindEl);
+      subEl.appendChild(idEl);
+      titleWrap.appendChild(nameEl);
+      titleWrap.appendChild(subEl);
+
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      setBadge(badge, sp.running, sp.paused ? "на паузе" : "");
+
+      top.appendChild(titleWrap);
+      top.appendChild(badge);
+      card.appendChild(top);
+
+      const metaList = document.createElement("div");
+      metaList.className = "space-meta-list";
+      const addRow = (k, v, isCode) => {
+        const r = document.createElement("div");
+        r.className = "space-meta-row";
+        const kl = document.createElement("span");
+        kl.textContent = k;
+        const vl = document.createElement(isCode ? "code" : "span");
+        vl.textContent = v;
+        r.appendChild(kl);
+        r.appendChild(vl);
+        metaList.appendChild(r);
+      };
+      addRow("tmux", sp.tmux_session, true);
+      if (sp.kind === "custom") {
+        addRow("Команда", sp.command || "python -u main.py", true);
+        addRow(".env", `${sp.env_count || 0} перем.`, false);
+      } else {
+        addRow("Токен", sp.token_configured ? (sp.token_preview || "задан") : "не задан", sp.token_configured);
+        addRow("Кэш БД", formatBytes(sp.db_size || 0), false);
+      }
+      card.appendChild(metaList);
+
+      const actions = document.createElement("div");
+      actions.className = "space-actions";
+      const makeBtn = (label, cls, onClick) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn btn-sm " + cls;
+        b.textContent = label;
+        b.addEventListener("click", onClick);
+        return b;
+      };
+
+      if (sp.running) {
+        actions.appendChild(makeBtn("Рестарт", "btn-primary", () => runSpaceAction(sp.id, "restart")));
+        actions.appendChild(makeBtn("Стоп", "btn-danger", () => runSpaceAction(sp.id, "stop")));
+      } else {
+        actions.appendChild(makeBtn("Старт", "btn-ok", () => runSpaceAction(sp.id, "start")));
+      }
+
+      actions.appendChild(makeBtn("Логи", "", () => openSpaceLogs(sp)));
+
+      if (sp.is_default) {
+        actions.appendChild(makeBtn("Настройки", "", () => switchTab("settings")));
+      } else {
+        actions.appendChild(makeBtn("Настроить", "", () => openSpaceEditor(sp)));
+        if (sp.has_app_repo) {
+          actions.appendChild(makeBtn("git pull", "", () => runSpaceAction(sp.id, "git_pull")));
+        }
+        actions.appendChild(makeBtn("Удалить", "btn-ghost", () => {
+          if (!window.confirm(`Удалить пространство «${sp.name}» (${sp.id}) вместе с данными?`)) return;
+          runSpaceAction(sp.id, "delete");
+        }));
+      }
+
+      card.appendChild(actions);
+      list.appendChild(card);
+    });
+  }
+
+  async function runSpaceAction(spaceId, action) {
+    try {
+      const { ok, data } = await api("/api/spaces/action", {
+        method: "POST",
+        body: JSON.stringify({ id: spaceId, action })
+      });
+      if (ok && data.ok) {
+        showToast(data.message || "Готово", false);
+        if (Array.isArray(data.spaces)) renderSpaces(data.spaces);
+        else loadSpaces();
+        if (action === "delete" && state.activeLogSpaceId === spaceId) {
+          state.activeLogSpaceId = "";
+          $("space-logs-card").classList.add("hidden");
+        }
+      } else {
+        showToast(data.error || "Ошибка действия", true);
+      }
+    } catch (_) {
+      showToast("Ошибка связи с панелью", true);
+    }
+  }
+
+  function renderEditEnvChips(envItems) {
+    const wrap = $("sp-edit-env-list");
+    if (!wrap) return;
+    wrap.innerHTML = "";
+    const list = (envItems || []).filter((it) => !state.editDeleteEnvKeys.includes(it.key));
+    if (!list.length) {
+      const empty = document.createElement("span");
+      empty.className = "muted small";
+      empty.textContent = "Переменных пока нет.";
+      wrap.appendChild(empty);
+      return;
+    }
+    list.forEach((it) => {
+      const chip = document.createElement("span");
+      chip.className = "env-chip";
+      const txt = document.createElement("span");
+      txt.textContent = `${it.key}=${it.is_secret ? (it.preview || "***") : it.value}`;
+      const del = document.createElement("button");
+      del.type = "button";
+      del.title = `Удалить ${it.key}`;
+      del.textContent = "×";
+      del.addEventListener("click", () => {
+        if (!state.editDeleteEnvKeys.includes(it.key)) state.editDeleteEnvKeys.push(it.key);
+        renderEditEnvChips(envItems);
+      });
+      chip.appendChild(txt);
+      chip.appendChild(del);
+      wrap.appendChild(chip);
+    });
+  }
+
+  function openSpaceEditor(sp) {
+    state.editDeleteEnvKeys = [];
+    $("sp-edit-id").value = sp.id;
+    $("sp-edit-title").textContent = `Настройки: ${sp.name}`;
+    $("sp-edit-sub").textContent = `${sp.id} • tmux: ${sp.tmux_session}`;
+    $("sp-edit-name").value = sp.name || "";
+    $("sp-edit-admin").value = sp.admin_id || "";
+    $("sp-edit-token").value = "";
+    $("sp-edit-token-hint").textContent = sp.token_configured
+      ? `(сейчас: ${sp.token_preview}; оставь пустым, чтобы не менять)`
+      : "(не задан)";
+    $("sp-edit-extra-env").value = "";
+    const cmdWrap = $("sp-edit-cmd-wrap");
+    if (sp.kind === "custom") {
+      cmdWrap.classList.remove("hidden");
+      $("sp-edit-cmd").value = sp.command || "python -u main.py";
+    } else {
+      cmdWrap.classList.add("hidden");
+    }
+    renderEditEnvChips(sp.env_items || []);
+    $("space-edit-card").classList.remove("hidden");
+    $("space-edit-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  async function openSpaceLogs(sp) {
+    state.activeLogSpaceId = sp.id;
+    $("sp-logs-title").textContent = `Логи: ${sp.name}`;
+    $("sp-logs-sub").textContent = `tmux: ${sp.tmux_session}`;
+    $("space-logs-card").classList.remove("hidden");
+    $("space-logs-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    await loadSpaceLogs();
+  }
+
+  async function loadSpaceLogs() {
+    if (!state.activeLogSpaceId) return;
+    const out = $("sp-logs-output");
+    if (!out) return;
+    out.textContent = "Загрузка логов...";
+    try {
+      const { ok, data } = await api(
+        `/api/spaces/logs?id=${encodeURIComponent(state.activeLogSpaceId)}&lines=250`
+      );
+      if (ok && data.ok) {
+        out.textContent = data.text || "(пустой вывод)";
+        out.scrollTop = out.scrollHeight;
+      } else {
+        out.textContent = data.text || data.error || "Не удалось загрузить логи";
+      }
+    } catch (_) {
+      out.textContent = "Ошибка связи с панелью.";
+    }
+  }
+
+  function bindSpaceEvents() {
+    const refreshBtn = $("btn-spaces-refresh");
+    if (refreshBtn) refreshBtn.addEventListener("click", () => loadSpaces());
+
+    const createCard = $("space-create-card");
+    const toggleBtn = $("btn-space-toggle-form");
+    if (toggleBtn && createCard) {
+      toggleBtn.addEventListener("click", () => {
+        createCard.classList.toggle("hidden");
+        if (!createCard.classList.contains("hidden")) {
+          createCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      });
+    }
+    const cancelCreate = $("btn-space-create-cancel");
+    if (cancelCreate && createCard) {
+      cancelCreate.addEventListener("click", () => createCard.classList.add("hidden"));
+    }
+
+    const kindSel = $("sp-kind");
+    const customWrap = $("sp-custom-fields");
+    if (kindSel && customWrap) {
+      kindSel.addEventListener("change", () => {
+        customWrap.classList.toggle("hidden", kindSel.value !== "custom");
+      });
+    }
+
+    const createForm = $("space-create-form");
+    if (createForm) {
+      createForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const btn = $("btn-sp-create-submit");
+        const status = $("sp-create-status");
+        const payload = {
+          kind: $("sp-kind").value,
+          name: $("sp-name").value.trim(),
+          id: $("sp-id").value.trim(),
+          admin_id: $("sp-admin").value.trim(),
+          bot_token: $("sp-token").value.trim(),
+          command: $("sp-cmd").value.trim(),
+          git_url: $("sp-git").value.trim(),
+          extra_env: parseExtraEnvText($("sp-extra-env").value),
+          auto_start: $("sp-autostart").checked
+        };
+        btn.disabled = true;
+        status.textContent = payload.git_url ? "Клонирование и создание..." : "Создание...";
+        try {
+          const { ok, data } = await api("/api/spaces/create", {
+            method: "POST",
+            body: JSON.stringify(payload)
+          });
+          if (ok && data.ok) {
+            showToast(data.message || "Пространство создано", false);
+            createForm.reset();
+            customWrap.classList.add("hidden");
+            createCard.classList.add("hidden");
+            if (Array.isArray(data.spaces)) renderSpaces(data.spaces);
+            else loadSpaces();
+          } else {
+            showToast(data.error || "Ошибка создания", true);
+          }
+        } catch (_) {
+          showToast("Ошибка связи с панелью", true);
+        } finally {
+          btn.disabled = false;
+          status.textContent = "";
+        }
+      });
+    }
+
+    const editCard = $("space-edit-card");
+    const cancelEdit = $("btn-space-edit-cancel");
+    if (cancelEdit && editCard) {
+      cancelEdit.addEventListener("click", () => editCard.classList.add("hidden"));
+    }
+
+    const editForm = $("space-edit-form");
+    if (editForm) {
+      editForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const payload = {
+          id: $("sp-edit-id").value,
+          name: $("sp-edit-name").value.trim(),
+          admin_id: $("sp-edit-admin").value.trim(),
+          bot_token: $("sp-edit-token").value.trim(),
+          extra_env: parseExtraEnvText($("sp-edit-extra-env").value),
+          delete_env_keys: state.editDeleteEnvKeys,
+          restart_if_running: $("sp-edit-restart").checked
+        };
+        if (!$("sp-edit-cmd-wrap").classList.contains("hidden")) {
+          payload.command = $("sp-edit-cmd").value.trim();
+        }
+        try {
+          const { ok, data } = await api("/api/spaces/update", {
+            method: "POST",
+            body: JSON.stringify(payload)
+          });
+          if (ok && data.ok) {
+            showToast(data.message || "Сохранено", false);
+            editCard.classList.add("hidden");
+            if (Array.isArray(data.spaces)) renderSpaces(data.spaces);
+            else loadSpaces();
+          } else {
+            showToast(data.error || "Ошибка сохранения", true);
+          }
+        } catch (_) {
+          showToast("Ошибка связи с панелью", true);
+        }
+      });
+    }
+
+    const spLogsRefresh = $("btn-sp-logs-refresh");
+    if (spLogsRefresh) spLogsRefresh.addEventListener("click", () => loadSpaceLogs());
+    const spLogsClose = $("btn-sp-logs-close");
+    if (spLogsClose) {
+      spLogsClose.addEventListener("click", () => {
+        state.activeLogSpaceId = "";
+        $("space-logs-card").classList.add("hidden");
+      });
+    }
+  }
+
   async function init() {
     try {
       const savedTheme = localStorage.getItem("panel_theme");
@@ -1108,6 +1479,7 @@
 
     bindEvents();
     bindCacheEvents();
+    bindSpaceEvents();
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }

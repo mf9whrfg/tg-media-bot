@@ -356,6 +356,25 @@ class PanelHandler(BaseHTTPRequestHandler):
             self._send_json(200, server_utils.manage_cache("list", query=q, limit=limit))
             return
 
+        if path == "/api/spaces":
+            if not self._require_auth():
+                return
+            self._send_json(200, {"ok": True, "spaces": server_utils.list_spaces()})
+            return
+
+        if path == "/api/spaces/logs":
+            if not self._require_auth():
+                return
+            qs = parse_qs(parsed.query)
+            sid = qs.get("id", ["default"])[0]
+            since_sig = qs.get("since", [""])[0]
+            try:
+                lines = int(qs.get("lines", ["200"])[0])
+            except ValueError:
+                lines = 200
+            self._send_json(200, server_utils.get_space_logs(sid, lines=lines, since_sig=since_sig))
+            return
+
         if path == "/api/backup/db":
             if not self._require_auth():
                 return
@@ -529,6 +548,54 @@ class PanelHandler(BaseHTTPRequestHandler):
             cache_key = str(body.get("cache_key", "")).strip()
             query = str(body.get("query", "")).strip()
             res = server_utils.manage_cache(action, query=query, cache_key=cache_key)
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/spaces/create":
+            if not self._require_auth():
+                return
+            extra_env = body.get("extra_env") if isinstance(body.get("extra_env"), dict) else None
+            res = server_utils.create_space(
+                name=str(body.get("name", "")),
+                space_id=str(body.get("id", "")),
+                kind=str(body.get("kind", "media-bot")),
+                command=str(body.get("command", "")),
+                git_url=str(body.get("git_url", "")),
+                bot_token=str(body.get("bot_token", "")),
+                admin_id=str(body.get("admin_id", "")),
+                extra_env=extra_env,
+                auto_start=bool(body.get("auto_start", False)),
+            )
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/spaces/update":
+            if not self._require_auth():
+                return
+            extra_env = body.get("extra_env") if isinstance(body.get("extra_env"), dict) else None
+            del_keys = body.get("delete_env_keys") if isinstance(body.get("delete_env_keys"), list) else None
+            res = server_utils.update_space(
+                space_id=str(body.get("id", "")),
+                name=body.get("name"),
+                command=body.get("command"),
+                bot_token=body.get("bot_token"),
+                admin_id=body.get("admin_id"),
+                extra_env=extra_env,
+                delete_env_keys=del_keys,
+                restart_if_running=bool(body.get("restart_if_running", True)),
+            )
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/spaces/action":
+            if not self._require_auth():
+                return
+            sid = str(body.get("id", "")).strip()
+            action = str(body.get("action", "")).strip()
+            if not sid or not action:
+                self._send_json(400, {"ok": False, "error": "Не указан ID пространства или действие"})
+                return
+            res = server_utils.space_action(sid, action)
             self._send_json(200 if res.get("ok") else 400, res)
             return
 
