@@ -136,9 +136,11 @@ HELP_TEXT = (
     "Inline-режим: @имя_бота запрос (отправка треков/видео в любом чате)\n"
     "Группы: бот реагирует на ссылки и команды в групповых чатах\n"
     "Настройки: /settings (качество, автоскачивание, подписи и обложки)\n"
+    "Конвертер файлов (в ЛС): отправь фото, видео, GIF или аудио — получишь кнопки (в PDF, сжать, JPG, кружочек, голосовое, MP3, GIF)\n"
+    "Склейка фото в PDF: /pdf (отправь несколько фото → «Собрать PDF»)\n"
     "Статистика: /stats\n\n"
     "Повторные запросы отправляются мгновенно из кэша.\n"
-    "Ограничение Telegram: до 50 МБ на файл."
+    "Ограничение Telegram: до 50 МБ на отправку и до 20 МБ на загрузку файла."
 )
 
 USER_AGENT = (
@@ -1735,6 +1737,389 @@ def clip_audio_file(src: Path, out: Path, start: float, end: float):
     ]
     subprocess.run(cmd, check=True, timeout=120)
     return probe_duration(out) or dur
+
+
+# ---------------------------------------------------------------------------
+# File converter helpers (2.1: PDF, JPG, compression, MP3, GIF/video)
+# ---------------------------------------------------------------------------
+
+MAX_PDF_PAGES = 30
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif", ".avif", ".tif", ".tiff", ".gif"}
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".3gp"}
+AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac", ".aac", ".wma"}
+
+
+def _parse_jpeg_info(data: bytes):
+    """Return (width, height, components) for a baseline/progressive JPEG, or None."""
+    if len(data) < 4 or data[0] != 0xFF or data[1] != 0xD8:
+        return None
+    i = 2
+    n = len(data)
+    while i < n:
+        while i < n and data[i] != 0xFF:
+            i += 1
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = data[i]
+        i += 1
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if i + 2 > n:
+            break
+        seg_len = int.from_bytes(data[i:i + 2], "big")
+        if seg_len < 2 or i + seg_len > n:
+            break
+        if marker in (0xC0, 0xC1, 0xC2):
+            if seg_len < 8:
+                return None
+            h = int.from_bytes(data[i + 3:i + 5], "big")
+            w = int.from_bytes(data[i + 5:i + 7], "big")
+            comp = data[i + 7]
+            if w > 0 and h > 0 and comp in (1, 3, 4):
+                return w, h, comp
+            return None
+        i += seg_len
+    return None
+
+
+def build_pdf_from_jpegs(jpegs: list) -> bytes:
+    """Build a valid PDF 1.4 containing one JPEG image per page (stdlib only)."""
+    objects = []
+
+    def add_obj(body: bytes) -> int:
+        objects.append(body)
+        return len(objects)
+
+    pages_placeholder_idx = add_obj(b"")  # 1-based id = 1
+    page_ids = []
+
+    for img_bytes in jpegs:
+        info = _parse_jpeg_info(img_bytes)
+        if not info:
+            continue
+        img_w, img_h, comp = info
+        # Fit page nicely within A4 portrait/landscape bounds (points)
+        max_w, max_h = (842.0, 595.0) if img_w > img_h else (595.0, 842.0)
+        scale = min(max_w / img_w, max_h / img_h, 1.0)
+        page_w = round(img_w * scale, 2)
+        page_h = round(img_h * scale, 2)
+
+        if comp == 1:
+            cs = b"/DeviceGray"
+        elif comp == 4:
+            cs = b"/DeviceCMYK"
+        else:
+            cs = b"/DeviceRGB"
+
+        img_header = (
+            f"<< /Type /XObject /Subtype /Image /Width {img_w} /Height {img_h} "
+            f"/ColorSpace {cs.decode('ascii')} /BitsPerComponent 8 "
+            f"/Filter /DCTDecode /Length {len(img_bytes)} >>\nstream\n"
+        ).encode("ascii")
+        img_obj_id = add_obj(img_header + img_bytes + b"\nendstream")
+
+        content = f"q {page_w} 0 0 {page_h} 0 0 cm /Im0 Do Q\n".encode("ascii")
+        content_obj_id = add_obj(
+            f"<< /Length {len(content)} >>\nstream\n".encode("ascii") + content + b"endstream"
+        )
+
+        page_obj_id = add_obj(
+            (
+                f"<< /Type /Page /Parent {pages_placeholder_idx} 0 R "
+                f"/MediaBox [0 0 {page_w} {page_h}] "
+                f"/Resources << /XObject << /Im0 {img_obj_id} 0 R >> >> "
+                f"/Contents {content_obj_id} 0 R >>"
+            ).encode("ascii")
+        )
+        page_ids.append(page_obj_id)
+
+    if not page_ids:
+        raise ValueError("Не удалось распознать ни одного изображения для PDF.")
+
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects[pages_placeholder_idx - 1] = (
+        f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>"
+    ).encode("ascii")
+    catalog_id = add_obj(f"<< /Type /Catalog /Pages {pages_placeholder_idx} 0 R >>".encode("ascii"))
+
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+    for idx, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out.extend(f"{idx} 0 obj\n".encode("ascii"))
+        out.extend(body)
+        out.extend(b"\nendobj\n")
+
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    out.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        (
+            f"trailer\n<< /Size {len(objects) + 1} /Root {catalog_id} 0 R >>\n"
+            f"startxref\n{xref_pos}\n%%EOF\n"
+        ).encode("ascii")
+    )
+    return bytes(out)
+
+
+def convert_image_to_jpg(src: Path, out: Path, quality: int = 3, max_side: int = 0):
+    """Convert any ffmpeg-supported image (JPG/PNG/WEBP/HEIC/AVIF/BMP/GIF) to baseline JPG."""
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-frames:v", "1"]
+    if max_side > 0:
+        cmd += ["-vf", f"scale='min({max_side},iw)':'min({max_side},ih)':force_original_aspect_ratio=decrease"]
+    cmd += ["-pix_fmt", "yuvj420p", "-q:v", str(quality), str(out)]
+    subprocess.run(cmd, check=True, timeout=60)
+
+
+def convert_to_mp3(src: Path, out: Path, bitrate: str = "192k"):
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", str(src),
+        "-vn",
+        "-c:a", "libmp3lame",
+        "-b:a", bitrate,
+        str(out),
+    ]
+    subprocess.run(cmd, check=True, timeout=180)
+    return probe_duration(out)
+
+
+def compress_video_file(src: Path, out: Path):
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", str(src),
+        "-vf", "scale='min(1280,iw)':-2",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "28",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "96k",
+        "-movflags", "+faststart",
+        str(out),
+    ]
+    subprocess.run(cmd, check=True, timeout=300)
+    return probe_duration(out)
+
+
+def convert_animation_to_mp4(src: Path, out: Path):
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", str(src),
+        "-vf", "scale='trunc(iw/2)*2':'trunc(ih/2)*2'",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "23",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        str(out),
+    ]
+    subprocess.run(cmd, check=True, timeout=180)
+    return probe_duration(out)
+
+
+def _download_tg_file_to(file_id: str, dest_dir: str, stem: str = "src", fallback_ext: str = ".bin"):
+    tg_file = bot.get_file(file_id)
+    fsize = getattr(tg_file, "file_size", None) or 0
+    if fsize and fsize > MAX_GET_FILE_BYTES:
+        raise ValueError("Файл больше 20 МБ (лимит загрузки Telegram Bot API).")
+    data = bot.download_file(tg_file.file_path)
+    ext = Path(tg_file.file_path).suffix.lower() or fallback_ext
+    out = Path(dest_dir) / f"{stem}{ext}"
+    out.write_bytes(data)
+    return out
+
+
+def _pdf_collect_keyboard(count: int):
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    if count > 0:
+        kb.row(types.InlineKeyboardButton(f"📄 Собрать PDF ({count})", callback_data="pdf:build"))
+        kb.row(
+            types.InlineKeyboardButton("🗑 Очистить", callback_data="pdf:clear"),
+            types.InlineKeyboardButton("✖ Отмена", callback_data="pdf:cancel"),
+        )
+    else:
+        kb.row(types.InlineKeyboardButton("✖ Отмена", callback_data="pdf:cancel"))
+    return kb
+
+
+def convert_and_send_pdf(chat_id: int, status_msg_id: int, file_ids: list, filename: str = "document.pdf"):
+    if not file_ids:
+        safe_edit_text(chat_id, status_msg_id, "Нет изображений для сборки PDF.")
+        return
+    updater = ProgressUpdater(chat_id, status_msg_id)
+    try:
+        with tempfile.TemporaryDirectory(prefix="tgpdf_") as tmpdir:
+            jpegs = []
+            total = len(file_ids)
+            for idx, fid in enumerate(file_ids, start=1):
+                updater.set_text(f"Скачиваю и готовлю фото {idx}/{total}...", force=(idx == 1))
+                src = _download_tg_file_to(fid, tmpdir, stem=f"in_{idx}", fallback_ext=".jpg")
+                data = src.read_bytes()
+                if _parse_jpeg_info(data):
+                    jpegs.append(data)
+                else:
+                    jpg_path = Path(tmpdir) / f"conv_{idx}.jpg"
+                    convert_image_to_jpg(src, jpg_path, quality=3, max_side=2000)
+                    jpegs.append(jpg_path.read_bytes())
+
+            updater.set_text("Собираю PDF...", force=True)
+            pdf_bytes = build_pdf_from_jpegs(jpegs)
+            if len(pdf_bytes) > MAX_BYTES:
+                jpegs_small = []
+                for idx, fid in enumerate(file_ids, start=1):
+                    src = _download_tg_file_to(fid, tmpdir, stem=f"sm_{idx}", fallback_ext=".jpg")
+                    jpg_path = Path(tmpdir) / f"sm_conv_{idx}.jpg"
+                    convert_image_to_jpg(src, jpg_path, quality=7, max_side=1400)
+                    jpegs_small.append(jpg_path.read_bytes())
+                pdf_bytes = build_pdf_from_jpegs(jpegs_small)
+            if len(pdf_bytes) > MAX_BYTES:
+                safe_edit_text(chat_id, status_msg_id, "PDF получился больше 50 МБ — уменьши количество фото.")
+                return
+
+            out_path = Path(tmpdir) / filename
+            out_path.write_bytes(pdf_bytes)
+            updater.set_text("Отправляю PDF в Telegram...", force=True)
+            with open(out_path, "rb") as f:
+                bot.send_document(
+                    chat_id,
+                    f,
+                    visible_file_name=filename,
+                    caption=f"Готово: {len(jpegs)} стр. • {format_bytes(len(pdf_bytes))}",
+                    timeout=180,
+                )
+            safe_delete_message(chat_id, status_msg_id)
+            db_log_event("download", "converter")
+    except Exception as e:
+        db_log_event("error", "converter", str(e))
+        safe_edit_text(chat_id, status_msg_id, f"Не удалось собрать PDF: {str(e)[:200]}")
+
+
+def convert_and_send_jpg(chat_id: int, status_msg_id: int, file_id: str, compress: bool = False):
+    updater = ProgressUpdater(chat_id, status_msg_id)
+    try:
+        with tempfile.TemporaryDirectory(prefix="tgimg_") as tmpdir:
+            updater.set_text("Скачиваю изображение...", force=True)
+            src = _download_tg_file_to(file_id, tmpdir, stem="img", fallback_ext=".bin")
+            orig_size = src.stat().st_size
+            out = Path(tmpdir) / ("compressed.jpg" if compress else "converted.jpg")
+            updater.set_text("Сжимаю изображение..." if compress else "Конвертирую в JPG...", force=True)
+            convert_image_to_jpg(src, out, quality=7 if compress else 2, max_side=1280 if compress else 0)
+            new_size = out.stat().st_size
+            if new_size > MAX_BYTES:
+                safe_edit_text(chat_id, status_msg_id, "Файл после обработки превышает 50 МБ.")
+                return
+            if compress and orig_size > 0:
+                saved = max(0, int(round((1 - new_size / orig_size) * 100)))
+                caption = f"Сжато: {format_bytes(orig_size)} → {format_bytes(new_size)} (−{saved}%)"
+            else:
+                caption = f"JPG • {format_bytes(new_size)}"
+            updater.set_text("Отправляю фото...", force=True)
+            with open(out, "rb") as f:
+                bot.send_photo(chat_id, f, caption=caption, timeout=120)
+            safe_delete_message(chat_id, status_msg_id)
+            db_log_event("download", "converter")
+    except Exception as e:
+        db_log_event("error", "converter", str(e))
+        safe_edit_text(chat_id, status_msg_id, f"Не удалось обработать изображение: {str(e)[:200]}")
+
+
+def convert_and_send_mp3(chat_id: int, status_msg_id: int, file_id: str, filename: str = ""):
+    updater = ProgressUpdater(chat_id, status_msg_id)
+    try:
+        with tempfile.TemporaryDirectory(prefix="tgmp3_") as tmpdir:
+            updater.set_text("Скачиваю файл...", force=True)
+            src = _download_tg_file_to(file_id, tmpdir, stem="media", fallback_ext=".mp4")
+            out = Path(tmpdir) / "audio.mp3"
+            updater.set_text("Конвертирую в MP3...", force=True)
+            dur = convert_to_mp3(src, out, bitrate="192k")
+            if out.stat().st_size > MAX_BYTES:
+                convert_to_mp3(src, out, bitrate="128k")
+            if out.stat().st_size > MAX_BYTES:
+                safe_edit_text(chat_id, status_msg_id, "MP3 получился больше 50 МБ.")
+                return
+            title = Path(filename).stem if filename else "audio"
+            updater.set_text("Отправляю MP3...", force=True)
+            with open(out, "rb") as f:
+                bot.send_audio(
+                    chat_id,
+                    f,
+                    title=title[:64],
+                    duration=int(round(dur)) if dur else None,
+                    caption=f"MP3 • {format_bytes(out.stat().st_size)}",
+                    timeout=180,
+                )
+            safe_delete_message(chat_id, status_msg_id)
+            db_log_event("download", "converter")
+    except Exception as e:
+        db_log_event("error", "converter", str(e))
+        safe_edit_text(chat_id, status_msg_id, f"Не удалось конвертировать в MP3: {str(e)[:200]}")
+
+
+def convert_and_send_compressed_video(chat_id: int, status_msg_id: int, file_id: str):
+    updater = ProgressUpdater(chat_id, status_msg_id)
+    try:
+        with tempfile.TemporaryDirectory(prefix="tgcvid_") as tmpdir:
+            updater.set_text("Скачиваю видео...", force=True)
+            src = _download_tg_file_to(file_id, tmpdir, stem="vid", fallback_ext=".mp4")
+            orig_size = src.stat().st_size
+            out = Path(tmpdir) / "compressed.mp4"
+            updater.set_text("Сжимаю видео (это может занять время)...", force=True)
+            dur = compress_video_file(src, out)
+            new_size = out.stat().st_size
+            if new_size > MAX_BYTES:
+                safe_edit_text(chat_id, status_msg_id, "Видео после сжатия всё равно больше 50 МБ.")
+                return
+            saved = max(0, int(round((1 - new_size / orig_size) * 100))) if orig_size > 0 else 0
+            caption = f"Сжато: {format_bytes(orig_size)} → {format_bytes(new_size)}" + (f" (−{saved}%)" if saved > 0 else "")
+            updater.set_text("Отправляю видео...", force=True)
+            with open(out, "rb") as f:
+                bot.send_video(
+                    chat_id,
+                    f,
+                    duration=int(round(dur)) if dur else None,
+                    supports_streaming=True,
+                    caption=caption,
+                    timeout=240,
+                )
+            safe_delete_message(chat_id, status_msg_id)
+            db_log_event("download", "converter")
+    except Exception as e:
+        db_log_event("error", "converter", str(e))
+        safe_edit_text(chat_id, status_msg_id, f"Не удалось сжать видео: {str(e)[:200]}")
+
+
+def convert_and_send_mp4_from_gif(chat_id: int, status_msg_id: int, file_id: str):
+    updater = ProgressUpdater(chat_id, status_msg_id)
+    try:
+        with tempfile.TemporaryDirectory(prefix="tgg2m_") as tmpdir:
+            updater.set_text("Скачиваю GIF...", force=True)
+            src = _download_tg_file_to(file_id, tmpdir, stem="anim", fallback_ext=".mp4")
+            out = Path(tmpdir) / "video.mp4"
+            updater.set_text("Конвертирую в MP4...", force=True)
+            dur = convert_animation_to_mp4(src, out)
+            if out.stat().st_size > MAX_BYTES:
+                safe_edit_text(chat_id, status_msg_id, "Файл после конвертации больше 50 МБ.")
+                return
+            updater.set_text("Отправляю видео...", force=True)
+            with open(out, "rb") as f:
+                bot.send_video(
+                    chat_id,
+                    f,
+                    duration=int(round(dur)) if dur else None,
+                    supports_streaming=True,
+                    caption=f"MP4 • {format_bytes(out.stat().st_size)}",
+                    timeout=180,
+                )
+            safe_delete_message(chat_id, status_msg_id)
+            db_log_event("download", "converter")
+    except Exception as e:
+        db_log_event("error", "converter", str(e))
+        safe_edit_text(chat_id, status_msg_id, f"Не удалось конвертировать GIF: {str(e)[:200]}")
 
 
 def youtube_video_format(quality: str) -> str:
@@ -3610,6 +3995,120 @@ def on_admin_callback(c):
         ).start()
 
 
+@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith(("pdf:", "fc:")))
+def on_converter_callback(c):
+    if not check_callback_access(c):
+        return
+    data = c.data
+    chat_id = c.message.chat.id
+    msg_id = c.message.message_id
+    uid = c.from_user.id if c.from_user else None
+
+    if data.startswith("pdf:"):
+        action = data.split(":", 1)[1]
+        state = get_user_state(uid) if uid is not None else None
+        items = list(state.get("items") or []) if state and state.get("type") == "pdf_collect" else []
+        if action == "cancel":
+            if uid is not None:
+                pop_user_state(uid)
+            bot.answer_callback_query(c.id, "Отменено")
+            safe_edit_text(chat_id, msg_id, "Сборка PDF отменена.")
+            return
+        if action == "clear":
+            if uid is not None and state and state.get("type") == "pdf_collect":
+                state["items"] = []
+                set_user_state(uid, state)
+            bot.answer_callback_query(c.id, "Список очищен")
+            safe_edit_text(
+                chat_id,
+                msg_id,
+                "Список очищен. Отправь фото (до 30 шт.) и нажми «Собрать PDF».",
+                reply_markup=_pdf_collect_keyboard(0),
+            )
+            return
+        if action == "build":
+            if not items:
+                bot.answer_callback_query(c.id, "Сначала отправь хотя бы одно фото.")
+                return
+            if uid is not None:
+                pop_user_state(uid)
+            bot.answer_callback_query(c.id, "Собираю PDF...")
+            safe_edit_text(chat_id, msg_id, f"Собираю PDF из {len(items)} фото...")
+            run_task(chat_id, msg_id, convert_and_send_pdf, items, "photos.pdf", user_id=uid)
+            return
+        bot.answer_callback_query(c.id)
+        return
+
+    # File converter actions: fc:<op>:<key>
+    parts = data.split(":", 2)
+    if len(parts) != 3:
+        bot.answer_callback_query(c.id, "Некорректная кнопка.")
+        return
+    _, op, key = parts
+    payload = get_action(key)
+    if not payload or not isinstance(payload, dict):
+        bot.answer_callback_query(c.id, "Кнопка устарела, отправь файл снова.")
+        return
+    fid = payload.get("file_id")
+    fname = payload.get("filename") or ""
+    if not fid:
+        bot.answer_callback_query(c.id, "Файл недоступен.")
+        return
+
+    if op == "pdf_add":
+        if uid is None:
+            bot.answer_callback_query(c.id)
+            return
+        state = get_user_state(uid)
+        if not state or state.get("type") != "pdf_collect" or state.get("chat_id") != chat_id:
+            state = {"type": "pdf_collect", "chat_id": chat_id, "items": []}
+        items = state.setdefault("items", [])
+        if len(items) >= MAX_PDF_PAGES:
+            bot.answer_callback_query(c.id, f"Максимум {MAX_PDF_PAGES} фото в одном PDF.")
+            return
+        items.append(fid)
+        set_user_state(uid, state)
+        bot.answer_callback_query(c.id, f"Добавлено в PDF ({len(items)})")
+        bot.send_message(
+            chat_id,
+            f"Добавлено фото #{len(items)} в альбом PDF.\nОтправь ещё фото (до {MAX_PDF_PAGES} шт.) или нажми «Собрать PDF».",
+            reply_markup=_pdf_collect_keyboard(len(items)),
+        )
+        return
+
+    bot.answer_callback_query(c.id)
+    if op == "pdf":
+        safe_edit_text(chat_id, msg_id, "Готовлю PDF...")
+        run_task(chat_id, msg_id, convert_and_send_pdf, [fid], f"{Path(fname).stem or 'photo'}.pdf", user_id=uid)
+    elif op == "img_comp":
+        safe_edit_text(chat_id, msg_id, "Сжимаю изображение...")
+        run_task(chat_id, msg_id, convert_and_send_jpg, fid, True, user_id=uid)
+    elif op == "img_jpg":
+        safe_edit_text(chat_id, msg_id, "Конвертирую в JPG...")
+        run_task(chat_id, msg_id, convert_and_send_jpg, fid, False, user_id=uid)
+    elif op == "vid_note":
+        safe_edit_text(chat_id, msg_id, "Готовлю кружочек...")
+        run_task(chat_id, msg_id, download_and_send_video_note, None, None, fid, user_id=uid)
+    elif op == "vid_voice":
+        safe_edit_text(chat_id, msg_id, "Готовлю голосовое...")
+        run_task(chat_id, msg_id, download_and_send_voice, None, None, fid, None, None, False, user_id=uid)
+    elif op == "aud_voice":
+        safe_edit_text(chat_id, msg_id, "Готовлю голосовое...")
+        run_task(chat_id, msg_id, download_and_send_voice, None, None, fid, None, None, True, user_id=uid)
+    elif op == "vid_gif":
+        safe_edit_text(chat_id, msg_id, "Готовлю GIF (без звука)...")
+        run_task(chat_id, msg_id, download_and_send_gif, None, None, fid, user_id=uid)
+    elif op == "vid_mp3":
+        safe_edit_text(chat_id, msg_id, "Извлекаю MP3...")
+        run_task(chat_id, msg_id, convert_and_send_mp3, fid, fname, user_id=uid)
+    elif op == "vid_comp":
+        safe_edit_text(chat_id, msg_id, "Ставлю сжатие видео в очередь...")
+        run_task(chat_id, msg_id, convert_and_send_compressed_video, fid, user_id=uid)
+    elif op == "gif_mp4":
+        safe_edit_text(chat_id, msg_id, "Конвертирую GIF в MP4...")
+        run_task(chat_id, msg_id, convert_and_send_mp4_from_gif, fid, user_id=uid)
+
+
 @bot.callback_query_handler(
     func=lambda c: c.data
     and c.data.startswith(("mv:", "ma:", "mn:", "mo:", "mg:", "mc:", "tv:", "ta:", "yv:", "ya:", "ypl:", "yp:", "sp:", "sr:", "vc:", "vv:", "vg:", "av:", "ly:", "cl:"))
@@ -3941,14 +4440,72 @@ def strip_leading_bot_mention(text: str):
     return False, text
 
 
+@bot.message_handler(commands=["pdf"])
+def cmd_pdf(m):
+    if not check_message_access(m, notify_in_group=True):
+        return
+    uid = m.from_user.id if m.from_user else None
+    if uid is None:
+        return
+    parts = (m.text or "").split(maxsplit=1)
+    arg = parts[1].strip().lower() if len(parts) > 1 else ""
+    if arg in ("done", "build", "ok", "готово"):
+        state = get_user_state(uid)
+        items = list(state.get("items") or []) if state and state.get("type") == "pdf_collect" else []
+        if not items:
+            bot.reply_to(m, "Список пуст. Сначала отправь /pdf и пришли фото.")
+            return
+        pop_user_state(uid)
+        status = bot.reply_to(m, f"Собираю PDF из {len(items)} фото...")
+        run_task(m.chat.id, status.message_id, convert_and_send_pdf, items, "photos.pdf", user_id=uid)
+        return
+    set_user_state(uid, {"type": "pdf_collect", "chat_id": m.chat.id, "items": []})
+    bot.reply_to(
+        m,
+        f"Режим сборки PDF включён.\nОтправь фото или картинки файлами (до {MAX_PDF_PAGES} шт.), затем нажми «Собрать PDF».\nДля отмены: /cancel",
+        reply_markup=_pdf_collect_keyboard(0),
+    )
+
+
+def _classify_incoming_media(m):
+    """Return (kind, file_id, filename, file_size) or None."""
+    if m.photo:
+        ph = m.photo[-1]
+        return "photo", ph.file_id, "photo.jpg", getattr(ph, "file_size", 0) or 0
+    if m.video:
+        v = m.video
+        return "video", v.file_id, getattr(v, "file_name", None) or "video.mp4", getattr(v, "file_size", 0) or 0
+    if m.animation:
+        a = m.animation
+        return "animation", a.file_id, getattr(a, "file_name", None) or "anim.mp4", getattr(a, "file_size", 0) or 0
+    if m.audio:
+        a = m.audio
+        return "audio", a.file_id, getattr(a, "file_name", None) or getattr(a, "title", None) or "audio.mp3", getattr(a, "file_size", 0) or 0
+    if m.document:
+        d = m.document
+        fname = getattr(d, "file_name", None) or "file"
+        ext = Path(fname).suffix.lower()
+        mime = (getattr(d, "mime_type", None) or "").lower()
+        fsize = getattr(d, "file_size", 0) or 0
+        if mime.startswith("image/") or ext in IMAGE_EXTS:
+            return "image_doc", d.file_id, fname, fsize
+        if mime.startswith("video/") or ext in VIDEO_EXTS:
+            return "video", d.file_id, fname, fsize
+        if mime.startswith("audio/") or ext in AUDIO_EXTS:
+            return "audio", d.file_id, fname, fsize
+    return None
+
+
 @bot.message_handler(
-    func=lambda m: bool(m.from_user and is_admin(m.from_user.id)),
+    func=lambda m: True,
     content_types=["photo", "video", "animation", "document", "audio", "voice", "video_note", "sticker"],
 )
-def on_admin_media(m):
+def on_incoming_media(m):
     uid = m.from_user.id if m.from_user else None
-    state = get_user_state(uid)
-    if state and state.get("chat_id") == m.chat.id and state.get("type") == "broadcast":
+    state = get_user_state(uid) if uid is not None else None
+
+    # Keep admin broadcast flow untouched
+    if uid is not None and is_admin(uid) and state and state.get("chat_id") == m.chat.id and state.get("type") == "broadcast":
         pop_user_state(uid)
         prompt_broadcast_confirm(
             m.chat.id,
@@ -3956,6 +4513,97 @@ def on_admin_media(m):
             source_msg_id=m.message_id,
             reply_to_message_id=m.message_id,
         )
+        return
+
+    media = _classify_incoming_media(m)
+    if not media:
+        return
+
+    # In groups only react if the user explicitly started /pdf in that chat
+    in_group = is_group_chat(m.chat)
+    if in_group and not (state and state.get("type") == "pdf_collect" and state.get("chat_id") == m.chat.id):
+        return
+
+    if not is_allowed(uid):
+        if not in_group:
+            bot.reply_to(m, "Доступ ограничен.")
+        return
+
+    if m.from_user:
+        db_touch_user(m.from_user)
+
+    kind, fid, fname, fsize = media
+
+    # Active multi-photo PDF collection
+    if state and state.get("type") == "pdf_collect" and state.get("chat_id") == m.chat.id:
+        if kind in ("photo", "image_doc"):
+            if fsize and fsize > MAX_GET_FILE_BYTES:
+                bot.reply_to(m, "Этот файл больше 20 МБ (лимит загрузки Telegram). Скинь его обычным фото.")
+                return
+            items = state.setdefault("items", [])
+            if len(items) >= MAX_PDF_PAGES:
+                bot.reply_to(
+                    m,
+                    f"Достигнут лимит: {MAX_PDF_PAGES} фото. Нажми «Собрать PDF».",
+                    reply_markup=_pdf_collect_keyboard(len(items)),
+                )
+                return
+            items.append(fid)
+            set_user_state(uid, state)
+            bot.reply_to(
+                m,
+                f"Добавлено фото #{len(items)}. Можно отправить ещё или собрать PDF.",
+                reply_markup=_pdf_collect_keyboard(len(items)),
+            )
+            return
+
+    if fsize and fsize > MAX_GET_FILE_BYTES:
+        bot.reply_to(m, "Файл больше 20 МБ — Telegram Bot API не даёт скачать файлы крупнее 20 МБ.")
+        return
+
+    key = store_action({"file_id": fid, "filename": fname, "kind": kind})
+    kb = types.InlineKeyboardMarkup(row_width=2)
+
+    if kind == "photo":
+        kb.row(
+            types.InlineKeyboardButton("📄 В PDF", callback_data=f"fc:pdf:{key}"),
+            types.InlineKeyboardButton("🗜 Сжать фото", callback_data=f"fc:img_comp:{key}"),
+        )
+        kb.row(types.InlineKeyboardButton("➕ Добавить в альбом PDF", callback_data=f"fc:pdf_add:{key}"))
+        bot.reply_to(m, "Что сделать с фото?", reply_markup=kb)
+    elif kind == "image_doc":
+        kb.row(
+            types.InlineKeyboardButton("🖼 В JPG", callback_data=f"fc:img_jpg:{key}"),
+            types.InlineKeyboardButton("🗜 Сжать JPG", callback_data=f"fc:img_comp:{key}"),
+        )
+        kb.row(
+            types.InlineKeyboardButton("📄 В PDF", callback_data=f"fc:pdf:{key}"),
+            types.InlineKeyboardButton("➕ В альбом PDF", callback_data=f"fc:pdf_add:{key}"),
+        )
+        bot.reply_to(m, f"Файл: {fname}\nЧто сделать?", reply_markup=kb)
+    elif kind == "video":
+        kb.row(
+            types.InlineKeyboardButton("⭕️ Кружочек", callback_data=f"fc:vid_note:{key}"),
+            types.InlineKeyboardButton("🎤 Голосовое", callback_data=f"fc:vid_voice:{key}"),
+        )
+        kb.row(
+            types.InlineKeyboardButton("🎵 В MP3", callback_data=f"fc:vid_mp3:{key}"),
+            types.InlineKeyboardButton("🎬 В GIF", callback_data=f"fc:vid_gif:{key}"),
+        )
+        kb.row(types.InlineKeyboardButton("🗜 Сжать видео", callback_data=f"fc:vid_comp:{key}"))
+        bot.reply_to(m, "Что сделать с видео?", reply_markup=kb)
+    elif kind == "animation":
+        kb.row(
+            types.InlineKeyboardButton("📹 В видео (MP4)", callback_data=f"fc:gif_mp4:{key}"),
+            types.InlineKeyboardButton("⭕️ Кружочек", callback_data=f"fc:vid_note:{key}"),
+        )
+        bot.reply_to(m, "Что сделать с GIF?", reply_markup=kb)
+    elif kind == "audio":
+        kb.row(
+            types.InlineKeyboardButton("🎤 В голосовое", callback_data=f"fc:aud_voice:{key}"),
+            types.InlineKeyboardButton("🎵 В MP3", callback_data=f"fc:vid_mp3:{key}"),
+        )
+        bot.reply_to(m, "Что сделать с аудио?", reply_markup=kb)
 
 
 @bot.message_handler(func=lambda m: True, content_types=["text"])
@@ -4022,6 +4670,7 @@ def on_text(m):
                 "/music": cmd_music,
                 "/audio": cmd_audio,
                 "/clip": cmd_clip,
+                "/pdf": cmd_pdf,
                 "/settings": cmd_settings,
                 "/stats": cmd_stats,
                 "/admin": cmd_admin,
@@ -4128,6 +4777,7 @@ BOT_COMMANDS = [
     types.BotCommand("music", "Поиск музыки по названию"),
     types.BotCommand("audio", "Скачать аудио по ссылке (MP3)"),
     types.BotCommand("clip", "Обрезать по таймкоду (0:30-1:00)"),
+    types.BotCommand("pdf", "Собрать фото в PDF"),
     types.BotCommand("settings", "Личные настройки"),
     types.BotCommand("stats", "Статистика и размер кэша"),
 ]
